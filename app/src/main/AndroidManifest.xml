@@ -5,6 +5,8 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.READ_CONTACTS" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
 
     <!-- WhatsApp packages so the app can hand a prepared reply to WhatsApp on Android 11+ -->
     <queries>
@@ -42,6 +44,12 @@
                 <action android:name="android.service.notification.NotificationListenerService" />
             </intent-filter>
         </service>
+
+        <!-- Keeps capture + automatic WhatsApp sending alive while the UI is closed -->
+        <service
+            android:name=".automation.AutomationService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
 
         <!-- Clicks WhatsApp's send button for queued automatic messages (trader inquiries / auto replies) -->
         <service

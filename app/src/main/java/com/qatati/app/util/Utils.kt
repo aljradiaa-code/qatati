@@ -64,6 +64,33 @@ fun whatsAppIntent(phone: String, text: String): Intent {
 }
 
 /**
+ * Intents that open WhatsApp directly (com.whatsapp first, then WhatsApp Business) with the
+ * message pre-filled, followed by the generic wa.me intent as a last resort. Targeting the
+ * package explicitly avoids the browser/chooser opening when wa.me has no default handler.
+ */
+fun whatsAppPackageIntents(phone: String, text: String): List<Intent> {
+    val encoded = URLEncoder.encode(text, "UTF-8")
+    val digits = normalizePhone(phone)
+    val target = if (digits.isNotBlank()) digits else ""
+    val uris = listOf(
+        "https://wa.me/$target?text=$encoded",
+        "whatsapp://send?phone=$target&text=$encoded",
+    )
+    val out = ArrayList<Intent>()
+    for (pkg in listOf("com.whatsapp", "com.whatsapp.w4b")) {
+        for (uri in uris) {
+            out.add(
+                Intent(Intent.ACTION_VIEW, Uri.parse(uri))
+                    .setPackage(pkg)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+        }
+    }
+    out.add(whatsAppIntent(phone, text))
+    return out
+}
+
+/**
  * Finds a phone number in the device contacts that matches the WhatsApp chat title
  * (used to auto-reply to a customer and to auto-send trader inquiries).
  * Returns "" when the contact is not found or contacts permission is missing.

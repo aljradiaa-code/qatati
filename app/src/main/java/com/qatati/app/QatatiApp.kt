@@ -317,8 +317,13 @@ fun QatatiApp(repo: AppRepository) {
                             settings = settings,
                             pendingSendCount = pendingCount,
                             onDispatchPending = {
-                                SendCoordinator.forceDispatch(context)
-                                showToast("جاري إرسال $pendingCount رسالة معلّقة عبر واتساب")
+                                SendCoordinator.forceDispatch(context) { message ->
+                                    showToast(message)
+                                    scope.launch {
+                                        kotlinx.coroutines.delay(2500)
+                                        reloadFromRepo()
+                                    }
+                                }
                             },
                             onSettingsChange = { updated ->
                                 settings = updated

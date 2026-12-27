@@ -106,12 +106,26 @@ object AutomationEngine {
             val supplier = findSupplier(suppliers, title)
             if (supplier != null) {
                 if (!MessageClassifier.containsPriceAmount(body)) return@forEach
-                val targetIndex = orders.indexOfFirst { it.status == "searching" || it.status == "new" }
-                    .let { idx ->
-                        if (idx >= 0) idx else orders.indexOfFirst {
+                // Route the merchant reply to the exact order this trader was asked about
+                // (recorded when the inquiry was queued); fall back to the active order only
+                // when no link exists (e.g. manually started inquiry).
+                val linkedOrderId = repo.findOrderIdForTraderReply(supplier.phone, supplier.name)
+                var targetIndex = if (linkedOrderId != null) {
+                    orders.indexOfFirst {
+                        it.id == linkedOrderId &&
                             it.status != "ignored" && it.status != "sent" && it.status != "waiting_vehicle"
-                        }
                     }
+                } else {
+                    -1
+                }
+                if (targetIndex < 0) {
+                    targetIndex = orders.indexOfFirst { it.status == "searching" || it.status == "new" }
+                        .let { idx ->
+                            if (idx >= 0) idx else orders.indexOfFirst {
+                                it.status != "ignored" && it.status != "sent" && it.status != "waiting_vehicle"
+                            }
+                        }
+                }
                 if (targetIndex < 0) {
                     skipped++
                     return@forEach
@@ -134,7 +148,13 @@ object AutomationEngine {
                     if (canUseAi) {
                         notes.add("تعذر تحليل رد ${supplier.name} بالذكاء — تم استخدام الاستخراج المحلي")
                     }
-                    MessageClassifier.localOffers(body, supplier.name, supplier.phone, settings.sarToYerRate)
+                    MessageClassifier.localOffers(
+                        body,
+                        supplier.name,
+                        supplier.phone,
+                        settings.sarToYerRate,
+                        target.parts.map { it.name },
+                    )
                 }
                 if (parsedOffers.isEmpty()) return@forEach
 
@@ -303,10 +323,13 @@ object AutomationEngine {
                     orderId = orderId,
                     recipientName = s.name,
                 )
+                // Remember which order this trader was asked about even if the message was
+                // already in the queue (duplicate prevention returns null).
+                repo.recordTraderInquiry(s.phone, orderId, s.name)
                 if (queued != null) {
                     sent++
                     traderInquiries++
-                } else {
+                } else if (s.phone.isBlank()) {
                     missingPhone++
                 }
             }
@@ -360,18 +383,31 @@ object AutomationEngine {
 
     private fun extractVehicle(parsed: ParsedOrder?, body: String): String {
         val fromAi = parsed?.vehicle?.trim().orEmpty()
-        val aiUsable = fromAi.isNotBlank() &&
-            normalizeArabic(fromAi) !in setOf("غير محدد", "غير معروف", "غير مذكور", "لا يوجد") &&
-            (MessageClassifier.hasVehicleInfo(fromAi) || fromAi.length >= 3)
-        if (aiUsable && (MessageClassifier.hasVehicleInfo(fromAi) || parsed?.vehicle?.isNotBlank() == true)) {
-            // Trust the model when it found a vehicle mention, but only if the original message
-            // (or the parsed phrase itself) actually carries a brand/model/year signal.
-            if (MessageClassifier.hasVehicleInfo(fromAi) || MessageClassifier.hasVehicleInfo(body)) {
-                return fromAi.take(100)
-            }
+        val local = MessageClassifier.localVehicle(body)
+        val aiBad = fromAi.isBlank() ||
+            normalizeArabic(fromAi) in setOf("غير محدد", "غير معروف", "غير مذكور", "لا يوجد")
+        val aiHasVehicle = !aiBad && MessageClassifier.hasVehicleInfo(fromAi)
+        if (!aiHasVehicle) return local.take(100)
+
+        // The AI found a vehicle; make sure we never lose the locally detected brand/model.
+        // Example: AI returns "كرولا" (unknown spelling) while the body also has "2005" → keep year;
+        // or AI returns an odd phrase while the body clearly names a known car brand → prefer local.
+        val aiBrands = TraderMatcher.detectBrands(fromAi)
+        val bodyBrands = TraderMatcher.detectBrands(body)
+        val localBrands = TraderMatcher.detectBrands(local)
+        if (aiBrands.isEmpty() && (bodyBrands.isNotEmpty() || localBrands.isNotEmpty())) {
+            return local.ifBlank { fromAi }.take(100)
         }
-        return MessageClassifier.localVehicle(body)
+        val output = StringBuilder(fromAi)
+        val normOut = normalizeArabic(fromAi)
+        if (!YEAR_REGEX_LOCAL.containsMatchIn(normOut)) {
+            val year = YEAR_REGEX_LOCAL.find(normalizeArabic(body))?.value
+            if (year != null) output.append(' ').append(year)
+        }
+        return output.toString().trim().take(100)
     }
+
+    private val YEAR_REGEX_LOCAL = Regex("\\b(19[5-9]\\d|20[0-3]\\d)\\b")
 
     /** Local fallback splitter used when AI is not configured or a request fails. */
     private fun fallbackParts(body: String): List<String> =

@@ -1,6 +1,7 @@
 package com.qatati.app.data
 
 import android.content.Context
+import com.qatati.app.util.normalizePhone
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -37,6 +38,7 @@ class AppRepository(context: Context) {
                 randomDelay = o.optBoolean("randomDelay", true),
                 approveTraders = o.optBoolean("approveTraders", false),
                 approveCustomer = o.optBoolean("approveCustomer", true),
+                workHoursEnabled = o.optBoolean("workHoursEnabled", false),
                 workStart = o.optString("workStart", "08:00"),
                 workEnd = o.optString("workEnd", "21:00"),
                 emergencyStopped = o.optBoolean("emergencyStopped", false),
@@ -59,6 +61,7 @@ class AppRepository(context: Context) {
             .put("randomDelay", settings.randomDelay)
             .put("approveTraders", settings.approveTraders)
             .put("approveCustomer", settings.approveCustomer)
+            .put("workHoursEnabled", settings.workHoursEnabled)
             .put("workStart", settings.workStart)
             .put("workEnd", settings.workEnd)
             .put("emergencyStopped", settings.emergencyStopped)
@@ -529,6 +532,74 @@ class AppRepository(context: Context) {
 
     fun clearPendingSends() {
         prefs.edit().putString("pendingSends", "[]").apply()
+    }
+
+    // ---------- Trader inquiry ↔ order links (for correct merchant reply routing) ----------
+
+    fun loadTraderInquiryLinks(): List<TraderInquiryLink> {
+        val raw = prefs.getString("traderInquiryLinks", "[]") ?: "[]"
+        return try {
+            val arr = JSONArray(raw)
+            val out = ArrayList<TraderInquiryLink>()
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                out.add(
+                    TraderInquiryLink(
+                        phone = o.optString("phone"),
+                        supplierName = o.optString("supplierName"),
+                        orderId = o.optInt("orderId"),
+                        timestamp = o.optLong("timestamp"),
+                    )
+                )
+            }
+            out
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    fun recordTraderInquiry(phone: String, orderId: Int, supplierName: String) {
+        val digits = normalizePhone(phone).ifBlank { phone.filter { it.isDigit() } }
+        if (digits.isBlank() || orderId <= 0) return
+        val normalizedName = normalizeArabic(supplierName)
+        val links = loadTraderInquiryLinks().filterNot {
+            it.orderId == orderId && (
+                (digits.isNotBlank() && normalizePhone(it.phone) == digits) ||
+                    (normalizedName.isNotBlank() && normalizeArabic(it.supplierName) == normalizedName)
+                )
+        }.toMutableList()
+        links.add(
+            0,
+            TraderInquiryLink(
+                phone = digits,
+                supplierName = supplierName,
+                orderId = orderId,
+                timestamp = System.currentTimeMillis(),
+            )
+        )
+        val arr = JSONArray()
+        links.take(200).forEach { link ->
+            arr.put(
+                JSONObject()
+                    .put("phone", link.phone)
+                    .put("supplierName", link.supplierName)
+                    .put("orderId", link.orderId)
+                    .put("timestamp", link.timestamp)
+            )
+        }
+        prefs.edit().putString("traderInquiryLinks", arr.toString()).apply()
+    }
+
+    fun findOrderIdForTraderReply(phone: String, supplierName: String): Int? {
+        val digits = normalizePhone(phone)
+        val normName = normalizeArabic(supplierName)
+        return loadTraderInquiryLinks().firstOrNull { link ->
+            val linkPhone = normalizePhone(link.phone)
+            val linkName = normalizeArabic(link.supplierName)
+            (digits.length >= 7 && linkPhone.isNotBlank() && linkPhone == digits) ||
+                (normName.length >= 3 && linkName.length >= 3 &&
+                    (linkName == normName || linkName.contains(normName) || normName.contains(linkName)))
+        }?.orderId?.takeIf { it > 0 }
     }
 
     // ---------- Send history (for rate limits) ----------

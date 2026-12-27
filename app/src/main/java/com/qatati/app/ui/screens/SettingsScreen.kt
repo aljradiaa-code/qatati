@@ -361,6 +361,46 @@ fun SettingsScreen(
                 onToggle = { onSettingsChange(settings.copy(randomDelay = !settings.randomDelay)) },
             )
             ToggleRow(
+                title = "تقييد الإرسال بأوقات العمل",
+                subtitle = if (settings.workHoursEnabled) {
+                    "الإرسال فقط بين ${settings.workStart} و${settings.workEnd} حسب توقيت الجهاز"
+                } else {
+                    "متوقف: الإرسال التلقائي مسموح 24 ساعة (الافتراضي)"
+                },
+                checked = settings.workHoursEnabled,
+                onToggle = { onSettingsChange(settings.copy(workHoursEnabled = !settings.workHoursEnabled)) },
+            )
+            if (settings.workHoursEnabled) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Box(modifier = Modifier.weight(1f)) {
+                        LabeledField(
+                            label = "بداية أوقات العمل (HH:mm)",
+                            value = settings.workStart,
+                            onValueChange = { input ->
+                                val cleaned = input.filter { it.isDigit() || it == ':' }.take(5)
+                                onSettingsChange(settings.copy(workStart = cleaned))
+                            },
+                            placeholder = "08:00",
+                        )
+                    }
+                    Box(modifier = Modifier.weight(1f)) {
+                        LabeledField(
+                            label = "نهاية أوقات العمل (HH:mm)",
+                            value = settings.workEnd,
+                            onValueChange = { input ->
+                                val cleaned = input.filter { it.isDigit() || it == ':' }.take(5)
+                                onSettingsChange(settings.copy(workEnd = cleaned))
+                            },
+                            placeholder = "21:00",
+                        )
+                    }
+                }
+                Spacer(Modifier.height(4.dp))
+            }
+            ToggleRow(
                 title = "إرسال الرد للعميل بموافقتي (اختياري)",
                 subtitle = "لا يُرسل أي رد للعميل إلا بعد تأكيدك · إرسال الطلبات للتجار تلقائي دائماً",
                 checked = settings.approveCustomer,
@@ -382,7 +422,11 @@ fun SettingsScreen(
             )
             Spacer(Modifier.height(6.dp))
             Text(
-                text = "أوقات العمل: ${settings.workStart} – ${settings.workEnd} · العملة: الريال اليمني · هامش الربح الثابت: $PROFIT_PERCENT% · يتم إيقاف الإرسال تلقائياً عند أي خطأ متكرر من واتساب.",
+                text = if (settings.workHoursEnabled) {
+                    "أوقات العمل: ${settings.workStart} – ${settings.workEnd} · العملة: الريال اليمني · هامش الربح الثابت: $PROFIT_PERCENT%"
+                } else {
+                    "أوقات العمل: غير مقيّدة (24 ساعة) · العملة: الريال اليمني · هامش الربح الثابت: $PROFIT_PERCENT%"
+                },
                 style = MaterialTheme.typography.labelSmall,
                 color = scheme.onSurfaceVariant,
                 lineHeight = 17.sp,
@@ -493,7 +537,7 @@ fun SettingsScreen(
                 )
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    text = "الرسائل المعلقة تنتظر فتح واتساب والضغط على زر الإرسال تلقائياً — تأكد من تفعيل خدمة إمكانية الوصول ثم اضغط الزر.",
+                    text = "الرسائل المعلقة تنتظر فتح واتساب والضغط على زر الإرسال تلقائياً — تأكد من تفعيل خدمة إمكانية الوصول. زر «إرسال الآن» يتجاوز تقييد أوقات العمل اختيارياً مع احترام الحدود اليومية/العام/الإيقاف الطارئ.",
                     style = MaterialTheme.typography.labelSmall,
                     color = scheme.onSurfaceVariant,
                     lineHeight = 16.sp,

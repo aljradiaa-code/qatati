@@ -57,16 +57,20 @@ object TraderMatcher {
         parts.map { normalizeArabic(it) }.filter { it.isNotBlank() }
 
     private val TOYOTA_KEYS = words(
-        "تويوتا", "لكزس", "لكزز", "كامري", "كورولا", "كورلا", "لاند", "هايلكس", "هايلوكس",
-        "برادو", "راف فور", "رافور", "افالون", "يارس", "هايس", "فورتشنر", "اف جي", "fj",
-        "كراون", "فيكتوريا", "تويوتا", "toyota", "lexus",
+        "تويوتا", "تايوتا", "لكزس", "لكزز", "لكسس", "كامري", "كمرري",
+        // الدارجة اليمنية "كرولا" وأشكال كتابة كورولا الشائعة
+        "كرولا", "كورولا", "كورلا", "كوريلا", "كروله", "كوروله",
+        "لاند", "لاندكروزر", "لاند كروزر", "هايلكس", "هايلوكس", "هايلوكس",
+        "برادو", "راف فور", "رافور", "rav4", "افالون", "اوريون", "يارس", "هايس",
+        "فورتشنر", "اف جي", "fj", "كراون", "فيكتوريا", "شاص", "تاكوما", "سيكويا",
+        "هايلاندر", "تندرا", "تويوتا", "toyota", "corolla", "camry", "hilux", "lexus",
     )
 
     private val HYUNDAI_KIA_KEYS = words(
-        "هيونداي", "هونداي", "كيا", "اكسنت", "النترا", "سوناتا", "توسان", "سانتافي",
-        "سنترافي", "سبورتاج", "سيراتو", "ريو", "كادينزا", "ازيرا", "كريتا", "فيرنا",
-        "فلوستر", "سول", "ستاركس", "بورتر", "كوبرا", "جينسس", "جينيسس", "i10", "i20",
-        "i30", "hyundai", "kia",
+        "هيونداي", "هونداي", "هينداي", "هونداى", "كيا", "اكسنت", "النترا", "الينترا",
+        "سوناتا", "توسان", "توسون", "سانتافي", "سنتافي", "سنترافي", "سبورتاج", "سيراتو",
+        "ريو", "كادينزا", "ازيرا", "كريتا", "فيرنا", "فلوستر", "سول", "ستاركس", "بورتر",
+        "كوبرا", "جينسس", "جينيسس", "بينقو", "بيكانتو", "i10", "i20", "i30", "hyundai", "kia",
     )
 
     private val ENGINE_KEYS = words(
@@ -162,9 +166,13 @@ object TraderMatcher {
         for (supplier in suppliers) {
             if (supplier.specialties.isEmpty()) continue
             if (needs.brand != null) {
-                if (needs.brand !in supplier.brands) continue
-            } else if (supplier.brands.isEmpty() && !needs.hasDismantleCue) {
-                continue
+                // Strict brand filtering: a Toyota order must never be offered to a Hyundai/Kia-only trader.
+                // Brand-neutral suppliers (brands empty) remain eligible as general parts traders.
+                if (supplier.brands.isNotEmpty() && needs.brand !in supplier.brands) continue
+            } else {
+                // Unknown/unsupported car brand: only brand-neutral (general) suppliers are safe;
+                // branded traders of unrelated brands must not appear as suitable matches.
+                if (supplier.brands.isNotEmpty()) continue
             }
             val supplierSpecs = supplier.specialties.toSet()
             val overlap = needs.specialties.filter { it != "general" && it in supplierSpecs }
@@ -176,6 +184,9 @@ object TraderMatcher {
             if (needs.brand != null && needs.brand in supplier.brands) {
                 score += 45
                 reasons.add("سيارة مطابقة: ${brandLabel(needs.brand)}")
+            } else if (needs.brand != null && supplier.brands.isEmpty()) {
+                score += 15
+                reasons.add("تاجر عام (بدون تخصيص علامة)")
             }
             if (overlap.isNotEmpty()) {
                 score += 24 * overlap.size

@@ -35,23 +35,29 @@ object MessageClassifier {
 
     /** Car brands/models/years used to decide whether the vehicle is mentioned. */
     private val VEHICLE_WORDS = listOf(
-        "تويوتا", "لكزس", "لكزز", "كامري", "كورولا", "كورلا", "هايلكس", "هايلوكس",
-        "برادو", "راف فور", "رافور", "افالون", "يارس", "هايس", "فورتشنر", "اف جي",
-        "كراون", "فيكتوريا", "لاند", "لاندكروزر", "هايلاندر", "سيكويا", "تندرا",
-        "هيونداي", "هونداي", "كيا", "اكسنت", "النترا", "سوناتا", "توسان", "سانتافي",
-        "سنتافي", "سنترافي", "سبورتاج", "سيراتو", "ريو", "كادينزا", "ازيرا", "كريتا",
-        "فيرنا", "فلوستر", "سول", "ستاركس", "بورتر", "جينسس", "جينيسيس", "بينقو",
-        "دينا", "بيكانتو", "سبورتاج", "نيسان", "صني", "التيما", "تيدا", "باترول",
-        "مكسima", "صني", "شيفروليه", "اوبترا", "كروز", "سبارك", "افيو", "ماليبو",
-        "فورد", "اكسبلورر", "تورس", "فوكس", "رينجر", "مازدا", "هوندا", "اكورد",
-        "سيفيك", "جيلي", "امجراند", "كولوس", "كولراي", "داستر", "لوجان", "سانديرو",
-        "سوزوكي", "سويفت", "فيتارا", "ميتسوبيشي", "لانسر", "باجيرو", "بيجو", "رينو",
-        "بي ام", "مرسيدس", "اودي", "فولكس", "جولف", "سكودا", "سيراتو", "تيريوس",
-        "بورش", "جيب", "رام", "دودج", "شارجر", "كريسلر", "لاند روفر", "رنج",
+        "تويوتا", "تايوتا", "لكزس", "لكزز", "لكسس", "كامري", "كمرري",
+        "كرولا", "كورولا", "كورلا", "كوريلا", "كروله", "كوروله",
+        "هايلكس", "هايلوكس", "برادو", "راف فور", "رافور", "rav4", "افالون", "اوريون",
+        "يارس", "هايس", "فورتشنر", "اف جي", "كراون", "فيكتوريا", "شاص", "تاكوما",
+        "تندرا", "لاند", "لاندكروزر", "لاند كروزر", "هايلاندر", "سيكويا",
+        "هيونداي", "هونداي", "هينداي", "كيا", "اكسنت", "النترا", "الينترا", "سوناتا",
+        "توسان", "توسون", "سانتافي", "سنتافي", "سنترافي", "سبورتاج", "سيراتو", "ريو",
+        "كادينزا", "ازيرا", "كريتا", "فيرنا", "فلوستر", "سول", "ستاركس", "بورتر",
+        "جينسس", "جينيسيس", "بينقو", "بيكانتو", "i10", "i20", "i30",
+        "نيسان", "صني", "التيما", "تيدا", "باترول", "باثفندر", "ددسن", "ماكسيما",
+        "شيفروليه", "اوبترا", "كروز", "سبارك", "افيو", "ماليبو", "كابرس", "تاهو",
+        "فورد", "اكسبلورر", "اكسبدشن", "تورس", "فوكس", "رينجر", "مازدا", "هوندا",
+        "اكورد", "سيفيك", "جيلي", "امجراند", "كولوس", "كولراي", "داستر", "لوجان",
+        "سانديرو", "سوزوكي", "سويفت", "فيتارا", "جيمني", "ميتسوبيشي", "لانسر",
+        "باجيرو", "بيجو", "رينو", "بي ام", "مرسيدس", "اودي", "فولكس", "جولف",
+        "سكودا", "تيريوس", "بورش", "جيب", "رام", "دودج", "شارجر", "كريسلر",
+        "لاند روفر", "رنج", "ايسوزو", "ديماكس", "يوكن", "تويوتا", "هيونداي",
     )
 
     private val YEAR_REGEX = Regex("\\b(19[5-9]\\d|20[0-3]\\d)\\b")
     private val AMOUNT_REGEX = Regex("\\d[\\d,]{1,9}")
+    private val AMOUNT_WITH_SUFFIX_REGEX =
+        Regex("(\\d[\\d,]{0,9}(?:\\.\\d+)?)\\s*(الف|الاف|k|ريال|ر\\.ي|ر\\.س|سعودي)?")
 
     /** Normalized text includes at least one specific part keyword. */
     private fun hasPartKeyword(normalized: String): Boolean {
@@ -110,24 +116,56 @@ object MessageClassifier {
     }
 
     /**
-     * Local fallback parser for a merchant's WhatsApp reply: picks the first reasonable
-     * amount as the offer price and converts Saudi Riyal mentions using the saved rate.
+     * Local fallback parser for a merchant's WhatsApp reply: understands "50 ألف" (= 50,000),
+     * ignores model years when a real price exists, converts Saudi Riyal mentions using the
+     * saved rate, and links the price to a requested part when its name is mentioned.
      */
     fun localOffers(
         text: String,
         traderName: String,
         traderPhone: String,
         sarToYerRate: Double,
+        partNames: List<String> = emptyList(),
     ): List<ParsedOffer> {
         val t = normalizeArabic(text)
-        val numbers = AMOUNT_REGEX.findAll(t)
-            .map { it.value.filter { c -> c.isDigit() }.toLongOrNull() }
-            .filterNotNull()
-            .filter { it in 100L..99_999_999L }
-            .toList()
-        if (numbers.isEmpty()) return emptyList()
-        var price = numbers.first()
-        val isSar = t.contains("سعودي") || t.contains("ر.س") || t.contains("rs") || t.contains("sar")
+        data class Candidate(
+            val value: Long,
+            val start: Int,
+            val end: Int,
+            val hasSuffix: Boolean,
+            val isMultiplier: Boolean,
+        )
+        val candidates = AMOUNT_WITH_SUFFIX_REGEX.findAll(t).mapNotNull { m ->
+            val raw = m.groupValues[1].replace(",", "")
+            val base = raw.toDoubleOrNull() ?: return@mapNotNull null
+            val suffix = m.groupValues[2]
+            val isMultiplier = suffix == "الف" || suffix == "الاف" || suffix.lowercase() == "k"
+            val value = if (isMultiplier) base * 1000.0 else base
+            if (value < 10.0 || value > 99_999_999.0) return@mapNotNull null
+            val whole = value.roundToLong()
+            val yearLike = !isMultiplier && whole in 1950L..2039L
+            Candidate(
+                value = whole,
+                start = m.range.first,
+                end = m.range.last,
+                hasSuffix = suffix.isNotBlank(),
+                isMultiplier = isMultiplier,
+            ) to yearLike
+        }.toList()
+        if (candidates.isEmpty()) return emptyList()
+
+        // Prefer a real price over a bare model year ("كامري 2005 ... 50 ألف").
+        val nonYears = candidates.filter { !it.second }
+        val pool = if (nonYears.isNotEmpty()) nonYears else candidates
+        val chosen = pool.firstOrNull { it.first.isMultiplier || it.first.hasSuffix }?.first
+            ?: pool.first().first
+        var price = chosen.value
+        val contextStart = (chosen.start - 12).coerceAtLeast(0)
+        val contextEnd = (chosen.end + 12).coerceAtMost(t.length)
+        val priceContext = t.substring(contextStart, contextEnd)
+        val isSar = priceContext.contains("سعودي") || priceContext.contains("ر.س") ||
+            priceContext.contains("rs") || priceContext.contains("sar") ||
+            (t.contains("سعودي") && !t.contains("ريال يمني"))
         if (isSar) {
             val rate = if (sarToYerRate > 0) sarToYerRate else 140.2
             price = (price * rate).roundToLong()
@@ -138,6 +176,12 @@ object MessageClassifier {
             t.contains("تجاري") || t.contains("كوري") || t.contains("صيني") -> "تجاري"
             else -> "—"
         }
+        val note = partNames.firstOrNull { part ->
+            val np = normalizeArabic(part)
+            np.isNotBlank() && (t.contains(np) || np.split(' ')
+                .filter { it.length >= 3 }
+                .any { token -> t.contains(token) })
+        }.orEmpty()
         return listOf(
             ParsedOffer(
                 traderName = traderName,
@@ -145,7 +189,7 @@ object MessageClassifier {
                 basePrice = price,
                 condition = condition,
                 city = "—",
-                note = "",
+                note = note,
             )
         )
     }

@@ -89,6 +89,8 @@ data class AppSettings(
     val randomDelay: Boolean = true,
     val approveTraders: Boolean = false,
     val approveCustomer: Boolean = true,
+    /** When false the automatic sender is allowed 24/7 (workStart/workEnd are ignored). */
+    val workHoursEnabled: Boolean = false,
     val workStart: String = "08:00",
     val workEnd: String = "21:00",
     val emergencyStopped: Boolean = false,
@@ -134,6 +136,14 @@ data class CaptureEvent(
         const val TYPE_IGNORED = "ignored"
     }
 }
+
+/** Links a sent/queued trader inquiry to the order it belongs to, so merchant replies route correctly. */
+data class TraderInquiryLink(
+    val phone: String,
+    val supplierName: String,
+    val orderId: Int,
+    val timestamp: Long,
+)
 
 /** A WhatsApp message waiting to be sent automatically (trader inquiry or customer auto-reply). */
 data class PendingSend(
