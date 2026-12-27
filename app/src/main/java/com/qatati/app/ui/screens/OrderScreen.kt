@@ -12,6 +12,8 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -22,13 +24,17 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ArrowForward
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.Chat
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Send
 import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -36,6 +42,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -49,15 +56,25 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.qatati.app.data.AiClient
+import com.qatati.app.data.AppSettings
+import com.qatati.app.data.CATEGORY_DISMANTLE
+import com.qatati.app.data.CATEGORY_WHOLESALE
 import com.qatati.app.data.Order
 import com.qatati.app.data.Offer
 import com.qatati.app.data.PartLine
+import com.qatati.app.data.SupplierMatch
+import com.qatati.app.data.TraderMatcher
 import com.qatati.app.data.bestOffer
 import com.qatati.app.data.buildReplyText
+import com.qatati.app.data.categoryLabel
 import com.qatati.app.data.customerPrice
 import com.qatati.app.data.formatNumber
 import com.qatati.app.data.formatYer
 import com.qatati.app.data.initialsOf
+import com.qatati.app.data.localOfferAnalysis
+import com.qatati.app.data.normalizeArabic
+import com.qatati.app.data.orderInquiryText
 import com.qatati.app.data.statusLabel
 import com.qatati.app.ui.components.Avatar
 import com.qatati.app.ui.components.CircleIconButton
@@ -68,17 +85,183 @@ import com.qatati.app.ui.components.SectionHead
 import com.qatati.app.ui.components.SoftCard
 import com.qatati.app.util.copyToClipboard
 import com.qatati.app.util.openWhatsApp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @Composable
 fun OrderScreen(
     order: Order,
+    suppliers: List<com.qatati.app.data.Supplier>,
+    settings: AppSettings,
     onBack: () -> Unit,
     onUpdateOrder: (Order) -> Unit,
+    onIgnore: () -> Unit,
+    onDelete: () -> Unit,
     onToast: (String) -> Unit,
 ) {
     val scheme = MaterialTheme.colorScheme
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var showSendDialog by remember { mutableStateOf(false) }
+    var replyLoading by remember { mutableStateOf(false) }
+    var analysisLoading by remember { mutableStateOf(false) }
+    var showOffersDialog by remember { mutableStateOf(false) }
+    var offerExtracting by remember { mutableStateOf(false) }
+    var offerError by remember { mutableStateOf<String?>(null) }
+    var confirmIgnore by remember { mutableStateOf(false) }
+    var confirmDelete by remember { mutableStateOf(false) }
+    val matches = remember(order, suppliers) { TraderMatcher.matchSuppliers(order, suppliers, limit = 6) }
+    val hasAiReply = !order.aiReply.isNullOrBlank() && order.aiReplyRaise == 0
+
+    fun generateAiReply() {
+        if (replyLoading) return
+        val priced = order.parts.filter { it.basePrice != null }
+        if (priced.isEmpty()) {
+            onToast("أضف أسعار القطع أولاً حتى يتولد الرد")
+            return
+        }
+        if (settings.apiKey.isBlank() || settings.model.isBlank()) {
+            onToast("أضف مفتاح API وموديل الذكاء الاصطناعي من الإعدادات")
+            return
+        }
+        val pricePairs = priced.map { it.name to formatYer(customerPrice(it.basePrice!!, 0)) }
+        val totalText = formatYer(priced.sumOf { customerPrice(it.basePrice!!, 0) })
+        replyLoading = true
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                AiClient.generateReply(
+                    baseUrl = settings.baseUrl,
+                    apiKey = settings.apiKey,
+                    model = settings.model,
+                    customerName = order.customerName,
+                    vehicle = order.vehicle,
+                    parts = pricePairs,
+                    totalText = totalText,
+                )
+            }
+            result.onSuccess { text ->
+                onUpdateOrder(order.copy(aiReply = text, aiReplyRaise = 0))
+                onToast("تم توليد الرد بالذكاء الاصطناعي ✓")
+            }.onFailure { e ->
+                onToast("تعذر توليد الرد بالذكاء: ${e.message ?: "خطأ"} — تم الإبقاء على القالب المحلي")
+            }
+            replyLoading = false
+        }
+    }
+
+    fun runOfferAnalysis(targetOrder: Order, targetOffers: List<Offer>) {
+        if (analysisLoading) return
+        if (targetOffers.isEmpty()) {
+            onToast("لا توجد عروض لتحليلها")
+            return
+        }
+        if (settings.apiKey.isBlank() || settings.model.isBlank()) {
+            onToast("أضف مفتاح API وموديل الذكاء الاصطناعي من الإعدادات")
+            return
+        }
+        analysisLoading = true
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                AiClient.analyzeOffers(
+                    baseUrl = settings.baseUrl,
+                    apiKey = settings.apiKey,
+                    model = settings.model,
+                    order = targetOrder,
+                    offers = targetOffers,
+                )
+            }
+            result.onSuccess { text ->
+                onUpdateOrder(targetOrder.copy(aiOfferAnalysis = text))
+                onToast("تم تحليل العروض بالذكاء الاصطناعي ✓")
+            }.onFailure { e ->
+                onToast("تعذر تحليل العروض: ${e.message ?: "خطأ"} — يظهر الملخص المحلي")
+            }
+            analysisLoading = false
+        }
+    }
+
+    fun extractOffers(text: String) {
+        if (offerExtracting) return
+        if (text.isBlank()) {
+            offerError = "الصق رسالة أو أكثر من رسائل التجار أولاً"
+            return
+        }
+        if (settings.apiKey.isBlank() || settings.model.isBlank()) {
+            offerError = "أضف مفتاح API وموديل الذكاء الاصطناعي من الإعدادات"
+            return
+        }
+        offerExtracting = true
+        offerError = null
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                AiClient.parseOffers(
+                    baseUrl = settings.baseUrl,
+                    apiKey = settings.apiKey,
+                    model = settings.model,
+                    messageText = text,
+                    sarToYerRate = settings.sarToYerRate,
+                )
+            }
+            result.onSuccess { parsed ->
+                val newOffers = parsed.map { p ->
+                    val normName = normalizeArabic(p.traderName)
+                    val sup = suppliers.firstOrNull { s ->
+                        val ns = normalizeArabic(s.name)
+                        ns.contains(normName) || normName.contains(ns) ||
+                            (p.traderPhone.isNotBlank() && s.phone == p.traderPhone)
+                    }
+                    Offer(
+                        traderName = p.traderName,
+                        traderPhone = p.traderPhone.ifBlank { sup?.phone ?: "" },
+                        basePrice = p.basePrice,
+                        condition = p.condition.ifBlank { "—" },
+                        city = if (p.city != "—" && p.city.isNotBlank()) p.city else sup?.city ?: "—",
+                        rating = sup?.rating ?: "—",
+                        response = sup?.response ?: "—",
+                    )
+                }
+                val existing = order.offers
+                val merged = (existing + newOffers.filter { n ->
+                    existing.none { it.traderName == n.traderName && it.basePrice == n.basePrice }
+                }).sortedBy { it.basePrice }
+                val added = merged.size - existing.size
+                if (added == 0) {
+                    offerError = "العروض المستخرجة موجودة مسبقاً في الطلب"
+                } else {
+                    val updated = order.copy(
+                        offers = merged,
+                        aiOfferAnalysis = null,
+                        traderCount = maxOf(order.traderCount, merged.size),
+                    )
+                    onUpdateOrder(updated)
+                    showOffersDialog = false
+                    offerError = null
+                    onToast("تم استخراج $added عرض · جاري تحليل العروض بالذكاء...")
+                    analysisLoading = true
+                    val analysis = withContext(Dispatchers.IO) {
+                        AiClient.analyzeOffers(
+                            baseUrl = settings.baseUrl,
+                            apiKey = settings.apiKey,
+                            model = settings.model,
+                            order = updated,
+                            offers = merged,
+                        )
+                    }
+                    analysis.onSuccess { txt ->
+                        onUpdateOrder(updated.copy(aiOfferAnalysis = txt))
+                        onToast("تم استخراج $added عرض وتحليلها بالذكاء الاصطناعي ✓")
+                    }.onFailure { e ->
+                        onToast("تم استخراج $added عرض · تعذر التحليل الذكي: ${e.message ?: "خطأ"} — يظهر الملخص المحلي")
+                    }
+                    analysisLoading = false
+                }
+            }.onFailure { e ->
+                offerError = "تعذر استخراج العروض: ${e.message ?: "خطأ غير معروف"}"
+            }
+            offerExtracting = false
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -270,16 +453,55 @@ fun OrderScreen(
         OrderSteps(status = order.status)
         Spacer(Modifier.height(4.dp))
 
+        // Suitable traders matched by category, car brands and part specialties
+        SectionHead(
+            title = "التجار المناسبون لهذا الطلب (${matches.size})",
+            actionText = "دليل التجار",
+            onAction = { onToast("افتح تبويب «التجار» من الشريط السفلي لتصنيف القائمة كاملة") },
+        )
+        if (matches.isEmpty()) {
+            SoftCard(modifier = Modifier.fillMaxWidth()) {
+                Text(
+                    text = "لا يوجد تجار مصنّفون يطابقون سيارة/تخصص هذا الطلب حالياً. صنّف التجار من تبويب «التجار» (جملة / تجزئة / تشليح + السيارات + التخصص) وسيظهرون هنا تلقائياً.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = scheme.onSurfaceVariant,
+                    lineHeight = 20.sp,
+                )
+            }
+        } else {
+            Text(
+                text = "مرتبون حسب مطابقة السيارة ثم التخصص ثم الفئة — اضغط «استفسار» لإرسال القطع المطلوبة للتاجر عبر واتساب.",
+                style = MaterialTheme.typography.labelSmall,
+                color = scheme.onSurfaceVariant,
+                lineHeight = 17.sp,
+                modifier = Modifier.padding(bottom = 8.dp),
+            )
+            matches.forEachIndexed { index, match ->
+                SuitableTraderCard(
+                    match = match,
+                    toneIndex = index,
+                    onInquiry = {
+                        openWhatsApp(context, match.supplier.phone, orderInquiryText(order))
+                        onToast("تم فتح واتساب للاستفسار من ${match.supplier.name}")
+                    },
+                )
+            }
+            Spacer(Modifier.height(4.dp))
+        }
+
         // Offers
         SectionHead(
             title = "العروض الواردة (${order.offers.size})",
-            actionText = "+ تجار إضافيون",
-            onAction = { onToast("سيتم إرسال استفسار لعدد إضافي من التجار ضمن حدود الإرسال") },
+            actionText = "لصق عروض التجار",
+            onAction = {
+                offerError = null
+                showOffersDialog = true
+            },
         )
         if (order.offers.isEmpty()) {
             SoftCard(modifier = Modifier.fillMaxWidth()) {
                 Text(
-                    text = "لم تصل عروض بعد. سيتم إرسال استفسارات للتجار المطابقين ضمن حدود الإرسال.",
+                    text = "لم تصل عروض بعد. أرسل استفسارات من «التجار المناسبون» أو الصق رسائل عروض التجار من واتساب ليستخرجها ويحللها الذكاء الاصطناعي.",
                     style = MaterialTheme.typography.bodySmall,
                     color = scheme.onSurfaceVariant,
                 )
@@ -292,6 +514,68 @@ fun OrderScreen(
                     offer = offer,
                     isBest = offer === best && index == 0,
                     toneIndex = index,
+                )
+            }
+        }
+
+        if (order.offers.isNotEmpty()) {
+            SoftCard(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.AutoAwesome,
+                            contentDescription = null,
+                            tint = scheme.primary,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Text(
+                            text = "تحليل عروض التجار",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = scheme.onSurface,
+                        )
+                    }
+                    Pill(
+                        text = if (order.aiOfferAnalysis != null) "ذكاء اصطناعي" else "ملخص محلي",
+                        containerColor = if (order.aiOfferAnalysis != null) scheme.primaryContainer else scheme.surfaceVariant,
+                        contentColor = if (order.aiOfferAnalysis != null) scheme.onPrimaryContainer else scheme.onSurfaceVariant,
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                    color = scheme.surfaceVariant.copy(alpha = 0.5f),
+                    border = BorderStroke(1.dp, scheme.outlineVariant.copy(alpha = 0.8f)),
+                ) {
+                    Text(
+                        text = order.aiOfferAnalysis ?: localOfferAnalysis(order.offers),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(12.dp),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = scheme.onSurface,
+                        lineHeight = 22.sp,
+                    )
+                }
+                Spacer(Modifier.height(10.dp))
+                GhostButton(
+                    text = when {
+                        analysisLoading -> "جاري تحليل العروض بالذكاء... (5–10 ث)"
+                        order.aiOfferAnalysis != null -> "إعادة تحليل العروض بالذكاء الاصطناعي"
+                        else -> "تحليل العروض بالذكاء الاصطناعي"
+                    },
+                    icon = Icons.Rounded.AutoAwesome,
+                    onClick = { if (!analysisLoading) runOfferAnalysis(order, order.offers) },
+                    modifier = Modifier.fillMaxWidth(),
                 )
             }
         }
@@ -324,14 +608,15 @@ fun OrderScreen(
                     )
                 }
                 Pill(
-                    text = "ريال يمني",
-                    containerColor = scheme.secondaryContainer,
-                    contentColor = scheme.onSecondaryContainer,
+                    text = if (hasAiReply) "ذكاء اصطناعي" else "قالب محلي",
+                    icon = if (hasAiReply) Icons.Rounded.AutoAwesome else null,
+                    containerColor = if (hasAiReply) scheme.primaryContainer else scheme.surfaceVariant,
+                    contentColor = if (hasAiReply) scheme.onPrimaryContainer else scheme.onSurfaceVariant,
                 )
             }
             Spacer(Modifier.height(4.dp))
             Text(
-                text = "كل قطعة في سطر مع سعرها · هامش الربح 15% مضاف تلقائياً",
+                text = "كل قطعة في سطر مع سعرها بالريال اليمني · هامش الربح 15% مضاف تلقائياً",
                 style = MaterialTheme.typography.labelSmall,
                 color = scheme.onSurfaceVariant,
             )
@@ -343,13 +628,33 @@ fun OrderScreen(
                 border = BorderStroke(1.dp, scheme.outlineVariant.copy(alpha = 0.8f)),
             ) {
                 Text(
-                    text = buildReplyText(order, 0),
+                    text = replyFor(order, 0),
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(12.dp),
                     style = MaterialTheme.typography.bodySmall,
                     color = scheme.onSurface,
                     lineHeight = 23.sp,
+                )
+            }
+            Spacer(Modifier.height(8.dp))
+            GhostButton(
+                text = when {
+                    replyLoading -> "جاري توليد الرد بالذكاء... (5–10 ث)"
+                    hasAiReply -> "إعادة توليد الرد بالذكاء الاصطناعي"
+                    else -> "توليد الرد بالذكاء الاصطناعي"
+                },
+                icon = Icons.Rounded.AutoAwesome,
+                onClick = { if (!replyLoading) generateAiReply() },
+                modifier = Modifier.fillMaxWidth(),
+            )
+            if (hasAiReply) {
+                Text(
+                    text = "الرد صيغ بالذكاء الاصطناعي وتم التحقق من كل قطعة وسعرها والإجمالي. أي رفع سعر عند الإرسال يستخدم القالب المحلي لضمان دقة الأسعار.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = scheme.onSurfaceVariant,
+                    lineHeight = 16.sp,
+                    modifier = Modifier.padding(top = 5.dp),
                 )
             }
             Spacer(Modifier.height(12.dp))
@@ -371,6 +676,27 @@ fun OrderScreen(
             }
         }
 
+        Spacer(Modifier.height(8.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (order.status != "ignored") {
+                GhostButton(
+                    text = "تجاهل الطلب",
+                    icon = Icons.Rounded.Block,
+                    onClick = { confirmIgnore = true },
+                    modifier = Modifier.weight(1f),
+                )
+            }
+            GhostButton(
+                text = "حذف الطلب",
+                icon = Icons.Rounded.Delete,
+                onClick = { confirmDelete = true },
+                modifier = Modifier.weight(1f),
+            )
+        }
+
         Spacer(Modifier.height(26.dp))
     }
 
@@ -379,7 +705,7 @@ fun OrderScreen(
             order = order,
             onDismiss = { showSendDialog = false },
             onConfirm = { extraPercent, openWhatsApp ->
-                val finalText = buildReplyText(order, extraPercent)
+                val finalText = replyFor(order, extraPercent)
                 copyToClipboard(context, finalText)
                 if (openWhatsApp) {
                     openWhatsApp(context, order.customerPhone, finalText)
@@ -389,6 +715,99 @@ fun OrderScreen(
                 onToast(
                     if (extraPercent > 0) "تم اعتماد الرد مع رفع السعر +$extraPercent%"
                     else "تم اعتماد الرد للعميل"
+                )
+            },
+        )
+    }
+
+    if (showOffersDialog) {
+        PasteOffersDialog(
+            existingCount = order.offers.size,
+            extracting = offerExtracting,
+            error = offerError,
+            onDismiss = {
+                showOffersDialog = false
+                offerError = null
+            },
+            onExtract = { extractOffers(it) },
+        )
+    }
+
+    if (confirmIgnore) {
+        AlertDialog(
+            onDismissRequest = { confirmIgnore = false },
+            containerColor = scheme.surface,
+            shape = RoundedCornerShape(24.dp),
+            title = {
+                Text(
+                    text = "تجاهل الطلب #${order.id}؟",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = scheme.onSurface,
+                )
+            },
+            text = {
+                Text(
+                    text = "سيختفي الطلب من الرئيسية وقائمة الطلبات النشطة، ويمكنك استعادته لاحقاً من قسم «الطلبات المتجاهلة» في الرئيسية.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = scheme.onSurfaceVariant,
+                    lineHeight = 20.sp,
+                )
+            },
+            confirmButton = {
+                GradientButton(
+                    text = "تجاهل",
+                    icon = Icons.Rounded.Block,
+                    onClick = {
+                        confirmIgnore = false
+                        onIgnore()
+                    },
+                )
+            },
+            dismissButton = {
+                GhostButton(
+                    text = "إلغاء",
+                    onClick = { confirmIgnore = false },
+                )
+            },
+        )
+    }
+
+    if (confirmDelete) {
+        AlertDialog(
+            onDismissRequest = { confirmDelete = false },
+            containerColor = scheme.surface,
+            shape = RoundedCornerShape(24.dp),
+            title = {
+                Text(
+                    text = "حذف الطلب #${order.id} نهائياً؟",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = scheme.error,
+                )
+            },
+            text = {
+                Text(
+                    text = "سيُحذف الطلب وجميع عروضه ورسائله من التطبيق نهائياً، ولا يمكن التراجع عن الحذف. إن أردت إخفاءه مؤقتاً استخدم «تجاهل الطلب».",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = scheme.onSurfaceVariant,
+                    lineHeight = 20.sp,
+                )
+            },
+            confirmButton = {
+                GradientButton(
+                    text = "حذف نهائي",
+                    icon = Icons.Rounded.Delete,
+                    onClick = {
+                        confirmDelete = false
+                        onDelete()
+                    },
+                )
+            },
+            dismissButton = {
+                GhostButton(
+                    text = "إلغاء",
+                    onClick = { confirmDelete = false },
                 )
             },
         )
@@ -638,6 +1057,7 @@ private fun SendReplyDialog(
 ) {
     val scheme = MaterialTheme.colorScheme
     var extra by remember { mutableIntStateOf(0) }
+    val usesAi = extra == 0 && !order.aiReply.isNullOrBlank() && order.aiReplyRaise == 0
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -671,7 +1091,7 @@ private fun SendReplyDialog(
 
                 Spacer(Modifier.height(12.dp))
                 Text(
-                    text = "معاينة الرسالة النهائية",
+                    text = "معاينة الرسالة النهائية · " + if (usesAi) "صياغة ذكاء اصطناعي" else "قالب محلي",
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.Bold,
                     color = scheme.onSurface,
@@ -684,7 +1104,7 @@ private fun SendReplyDialog(
                     border = BorderStroke(1.dp, scheme.outlineVariant.copy(alpha = 0.8f)),
                 ) {
                     Text(
-                        text = buildReplyText(order, extra),
+                        text = replyFor(order, extra),
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(12.dp),
@@ -812,5 +1232,196 @@ private fun StepBoxButton(
             fontWeight = FontWeight.ExtraBold,
             color = scheme.onSurface,
         )
+    }
+}
+
+/** Uses the validated AI reply only when no extra raise was chosen; otherwise the exact local template. */
+private fun replyFor(order: Order, extraPercent: Int): String {
+    val ai = order.aiReply
+    return if (extraPercent == 0 && !ai.isNullOrBlank() && order.aiReplyRaise == 0) ai else buildReplyText(order, extraPercent)
+}
+
+@Composable
+private fun SuitableTraderCard(
+    match: SupplierMatch,
+    toneIndex: Int,
+    onInquiry: () -> Unit,
+) {
+    val scheme = MaterialTheme.colorScheme
+    val supplier = match.supplier
+    val (catContainer, catContent) = when (supplier.category) {
+        CATEGORY_WHOLESALE -> scheme.primaryContainer to scheme.onPrimaryContainer
+        CATEGORY_DISMANTLE -> scheme.tertiaryContainer to scheme.onTertiaryContainer
+        else -> scheme.secondaryContainer to scheme.onSecondaryContainer
+    }
+    SoftCard(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(bottom = 8.dp),
+        padding = 12.dp,
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Avatar(text = initialsOf(supplier.name), size = 38.dp, toneIndex = toneIndex)
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = supplier.name,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = scheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = "${supplier.city} · ${supplier.response}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = scheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (match.reasons.isNotEmpty()) {
+                    Text(
+                        text = match.reasons.joinToString(" · "),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = scheme.primary,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        lineHeight = 15.sp,
+                    )
+                }
+            }
+            Column(
+                horizontalAlignment = Alignment.End,
+                verticalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                Pill(
+                    text = categoryLabel(supplier.category),
+                    containerColor = catContainer,
+                    contentColor = catContent,
+                )
+                Surface(
+                    onClick = onInquiry,
+                    shape = RoundedCornerShape(9.dp),
+                    color = scheme.primary,
+                ) {
+                    Text(
+                        text = "استفسار واتساب",
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = scheme.onPrimary,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PasteOffersDialog(
+    existingCount: Int,
+    extracting: Boolean,
+    error: String?,
+    onDismiss: () -> Unit,
+    onExtract: (String) -> Unit,
+) {
+    val scheme = MaterialTheme.colorScheme
+    var text by remember { mutableStateOf("") }
+
+    Dialog(
+        onDismissRequest = { if (!extracting) onDismiss() },
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 24.dp),
+            shape = RoundedCornerShape(26.dp),
+            color = scheme.surface,
+            border = BorderStroke(1.dp, scheme.outlineVariant),
+            tonalElevation = 6.dp,
+        ) {
+            Column(
+                modifier = Modifier
+                    .padding(18.dp)
+                    .imePadding()
+                    .verticalScroll(rememberScrollState()),
+            ) {
+                Text(
+                    text = "لصق عروض التجار",
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = scheme.onSurface,
+                )
+                Spacer(Modifier.height(3.dp))
+                Text(
+                    text = "انسخ رسائل التجار من واتساب والصقها هنا، وسيستخرج الذكاء الاصطناعي العروض والأسعار ثم يحللها تلقائياً.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = scheme.onSurfaceVariant,
+                    lineHeight = 17.sp,
+                )
+                Spacer(Modifier.height(10.dp))
+                OutlinedTextField(
+                    value = text,
+                    onValueChange = { if (!extracting) text = it },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 140.dp),
+                    label = { Text("رسائل / عروض التجار") },
+                    placeholder = {
+                        Text(
+                            text = "مثال:\nمحل النور: فلتر زيت كامري 45 ريال\nمشلح الأمانة: مكينة كامري 2008 — 8,500 ر.ي\nالسرعة: حساس هواء 60 ريال سعودي",
+                            style = MaterialTheme.typography.labelSmall,
+                        )
+                    },
+                    minLines = 6,
+                    maxLines = 10,
+                    shape = RoundedCornerShape(14.dp),
+                )
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = "• الأسعار بالريال السعودي تُحوَّل تلقائياً بسعر الصرف في الإعدادات ثم يضاف ربح 15% في سعر العميل.\n• العروض الحالية في الطلب: $existingCount",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = scheme.onSurfaceVariant,
+                    lineHeight = 17.sp,
+                )
+                if (!error.isNullOrBlank()) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = error.orEmpty(),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = scheme.error,
+                        fontWeight = FontWeight.Bold,
+                        lineHeight = 17.sp,
+                    )
+                }
+                Spacer(Modifier.height(12.dp))
+                GradientButton(
+                    text = if (extracting) "جاري استخراج العروض وتحليلها بالذكاء..." else "استخراج العروض وتحليلها بالذكاء",
+                    icon = Icons.Rounded.AutoAwesome,
+                    onClick = { onExtract(text) },
+                    enabled = !extracting,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    text = "إلغاء",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = scheme.onSurfaceVariant,
+                    fontWeight = FontWeight.Bold,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable(enabled = !extracting, onClick = onDismiss)
+                        .padding(vertical = 8.dp),
+                )
+            }
+        }
     }
 }

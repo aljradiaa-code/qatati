@@ -33,6 +33,8 @@ fun sarToYer(priceSar: Double, rate: Double): Long = (priceSar * rate).roundToLo
  * Imports an inventory file picked through the Android document picker.
  * - .xlsx: parsed natively (zip + XML), prices read from the "السعر" column and treated as SAR.
  * - .pdf: text extracted with PdfBox-Android; trader quote rows (… حبه 1 8.00 8.00) are parsed, prices SAR.
+ *   Scanned/image-only PDFs fall back to on-device OCR (PdfRenderer + Tesseract).
+ * - images (jpg/png/webp): on-device OCR, prices treated as SAR.
  * - .csv / .txt: treated as already priced in Yemeni Rial.
  */
 fun importInventoryFromUri(
@@ -65,17 +67,25 @@ fun importInventoryFromUri(
 
             lower.endsWith(".pdf") -> {
                 PDFBoxResourceLoader.init(context.applicationContext)
-                val parsed = context.contentResolver.openInputStream(uri)
+                var parsed = context.contentResolver.openInputStream(uri)
                     ?.use { PdfInventoryParser.parse(it, startId, rate) }
                     ?: return ImportOutcome.Failure("تعذر فتح الملف")
+                var viaOcr = false
                 if (parsed.items.isEmpty()) {
-                    ImportOutcome.Failure("لم يتم العثور على أصناف قابلة للقراءة في ملف PDF: $name")
+                    // No text layer (or unreadable rows): treat as a scanned PDF and run OCR.
+                    val ocrText = OcrEngine.recognizePdf(context, uri)
+                    parsed = OcrInventoryParser.parse(ocrText, startId, rate)
+                    viaOcr = parsed.items.isNotEmpty()
+                }
+                if (parsed.items.isEmpty()) {
+                    ImportOutcome.Failure("لم يتم العثور على أصناف قابلة للقراءة في ملف PDF حتى بعد OCR: $name")
                 } else {
-                    val skippedNote = if (parsed.skipped > 0) " · $parsed.skipped سطر لم يُقرأ" else ""
+                    val skippedNote = if (parsed.skipped > 0) " · ${parsed.skipped} سطر لم يُقرأ" else ""
+                    val source = if (viaOcr) "PDF ممسوح ضوئياً عبر OCR" else "PDF"
                     ImportOutcome.Success(
                         items = parsed.items,
                         skipped = parsed.skipped,
-                        message = "تم استيراد ${parsed.items.size} قطعة من PDF ($name) · حُوّلت الأسعار من الريال السعودي بسعر $rate$skippedNote",
+                        message = "تم استيراد ${parsed.items.size} قطعة من $source ($name) · حُوّلت الأسعار من الريال السعودي بسعر $rate$skippedNote",
                     )
                 }
             }
@@ -98,10 +108,23 @@ fun importInventoryFromUri(
             }
 
             lower.endsWith(".xls") -> ImportOutcome.Failure("صيغة xls القديمة غير مدعومة — احفظ الملف كـ xlsx ثم أعد الاستيراد")
-            lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".png") || lower.endsWith(".webp") ->
-                ImportOutcome.Failure("استيراد الصور غير مدعوم بعد — استخدم Excel أو PDF أو CSV")
 
-            else -> ImportOutcome.Failure("صيغة $name غير مدعومة — المدعوم: Excel (xlsx) و PDF و CSV/TXT")
+            lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".png") ||
+                lower.endsWith(".webp") || lower.endsWith(".bmp") || mime.startsWith("image/") -> {
+                val ocrText = OcrEngine.recognizeUri(context, uri)
+                val parsed = OcrInventoryParser.parse(ocrText, startId, rate)
+                if (parsed.items.isEmpty()) {
+                    ImportOutcome.Failure("تم تشغيل OCR لكن لم يتم العثور على أصناف بأسعار واضحة في الصورة: $name")
+                } else {
+                    ImportOutcome.Success(
+                        items = parsed.items,
+                        skipped = parsed.skipped,
+                        message = "تم استيراد ${parsed.items.size} قطعة بالتعرف الضوئي OCR من الصورة ($name) · حُوّلت الأسعار من الريال السعودي بسعر $rate",
+                    )
+                }
+            }
+
+            else -> ImportOutcome.Failure("صيغة $name غير مدعومة — المدعوم: Excel (xlsx) و PDF و صور (OCR) و CSV/TXT")
         }
     } catch (e: Exception) {
         ImportOutcome.Failure("تعذر قراءة الملف: ${e.message ?: "خطأ غير معروف"}")
@@ -486,5 +509,160 @@ object PdfInventoryParser {
             return tokens.take(take).joinToString(" ") to tokens.drop(take).joinToString(" ")
         }
         return first to tokens.drop(1).joinToString(" ")
+    }
+}
+
+/**
+ * Turns raw OCR text into inventory rows. OCR output is noisier than a PDF text layer,
+ * so after trying the strict trader-quote layout (… حبه 1 8.00 8.00) it falls back to a
+ * tolerant row heuristic: [serial?] [part code?] [brand?] description… [price].
+ */
+object OcrInventoryParser {
+
+    private val CODE_TOKEN = Regex("^[A-Za-z0-9][A-Za-z0-9\\-/\\._]{2,}$")
+    private val SPACES = Regex("\\s+")
+    private val BRANDS = listOf(
+        "تجاري", "تيواني", "تايواني", "وكالة", "وكاله", "كوري", "موصل",
+        "امريكي", "أمريكي", "ياباني", "الماني", "ألماني", "اصلي", "أصلي",
+    )
+
+    private fun normalizeDigits(s: String): String = buildString {
+        for (ch in s) {
+            when (ch) {
+                in '\u0660'..'\u0669' -> append('0' + (ch - '\u0660'))
+                in '\u06F0'..'\u06F9' -> append('0' + (ch - '\u06F0'))
+                '\u066B' -> append('.')
+                '\u066C' -> append(',')
+                else -> append(ch)
+            }
+        }
+    }
+
+    private fun parseNumber(token: String): Double? {
+        val cleaned = token
+            .trim('|', '،', ',', '.', ':', '؛', ';', ')', '(', ']', '[', '*')
+            .replace(",", "")
+            .replace("٬", "")
+            .trimEnd('.')
+        if (cleaned.isEmpty() || cleaned.length > 12) return null
+        if (!cleaned.all { it.isDigit() || it == '.' }) return null
+        if (cleaned.count { it == '.' } > 1) return null
+        return cleaned.toDoubleOrNull()
+    }
+
+    private fun isNoisePrice(tok: String): Boolean =
+        tok in setOf("ر.ي", "ريال", "ريالاً", "ر ي", "SAR", "sar", "ريالا")
+
+    fun parse(rawText: String, startId: Int, sarRate: Double): ParsedInventory {
+        val normalized = normalizeDigits(rawText)
+        val items = ArrayList<InventoryItem>()
+        var skipped = 0
+        var nextId = startId
+
+        normalized.lines().forEach { rawLine ->
+            val line = rawLine
+                .replace('\u200f', ' ')
+                .replace('\u200e', ' ')
+                .replace(SPACES, " ")
+                .trim()
+            if (line.length < 8) return@forEach
+            val tokens = line.split(' ').filter { it.isNotBlank() }.toMutableList()
+            if (tokens.size < 3) return@forEach
+
+            val hasHabba = tokens.any { it.trim('|', ':', '،', '.') in setOf("حبه", "حبة", "حيه", "حيـه") }
+
+            // Locate the price from the right. Trader-quote rows end with qty, unit price, total.
+            var priceIdx = -1
+            var price = 0.0
+            var numbersAtEnd = 0
+            var lastNumIdx = -1
+            var prevNumIdx = -1
+            for (i in tokens.indices.reversed()) {
+                val tok = tokens[i]
+                if (isNoisePrice(tok) || tok in setOf("=", "-", "—")) continue
+                val num = parseNumber(tok)
+                if (num != null && num > 0) {
+                    if (lastNumIdx < 0) lastNumIdx = i else if (prevNumIdx < 0) prevNumIdx = i
+                    numbersAtEnd++
+                    if (numbersAtEnd > 3) break
+                } else if (numbersAtEnd > 0) {
+                    break
+                }
+            }
+            if (lastNumIdx >= 0) {
+                if (hasHabba && prevNumIdx >= 0 && lastNumIdx > prevNumIdx) {
+                    // … حبه qty unitPrice total
+                    val candidate = parseNumber(tokens[prevNumIdx]) ?: 0.0
+                    priceIdx = prevNumIdx
+                    price = candidate
+                } else {
+                    priceIdx = lastNumIdx
+                    price = parseNumber(tokens[lastNumIdx]) ?: 0.0
+                }
+            }
+            if (priceIdx < 2 || price <= 0.0) {
+                skipped++
+                return@forEach
+            }
+
+            val before = tokens.take(priceIdx).toMutableList()
+            // Drop trailing "حبه" and quantity token from the description side.
+            while (before.isNotEmpty() && before.last().trim('|', ':', '،', '.') in setOf("حبه", "حبة", "حيه", "حيـه")) {
+                before.removeAt(before.size - 1)
+            }
+            if (hasHabba && before.isNotEmpty()) {
+                val qtyCand = parseNumber(before.last())
+                if (qtyCand != null && qtyCand in 1.0..999.0 && before.size > 2) before.removeAt(before.size - 1)
+            }
+            // Drop a leading serial number.
+            if (before.size > 2 && before[0].all { it.isDigit() } && before[0].length <= 4) before.removeAt(0)
+
+            var code = "—"
+            val codeIdx = before.indexOfFirst { tok ->
+                val t = tok.trim('|', ':', '،', ',', '.')
+                CODE_TOKEN.matches(t) && t.count { it.isDigit() } >= 2 && t.length <= 24
+            }
+            if (codeIdx >= 0) {
+                code = before.removeAt(codeIdx).trim('|', ':', '،', ',', '.')
+            }
+
+            var brand = "—"
+            val brandIdx = before.indexOfFirst { tok -> BRANDS.any { normalizeArabic(it) == normalizeArabic(tok) } }
+            if (brandIdx >= 0) {
+                brand = before.removeAt(brandIdx)
+            } else if (before.isNotEmpty()) {
+                val first = before[0].trim('|', ':', '،', ',')
+                if (first.length in 2..16 && first.all { it.code < 128 && (it.isLetter() || it == '.' || it == '&' || it == '-') }) {
+                    brand = before.removeAt(0)
+                }
+            }
+
+            val desc = before.joinToString(" ") { it.trim('|', ':', '،', '-', '_', '.', ',', '*') }
+                .replace(SPACES, " ")
+                .trim()
+            val arabicCount = desc.count { it in '\u0600'..'\u06FF' }
+            if (desc.length < 4 || arabicCount < 2) {
+                skipped++
+                return@forEach
+            }
+            val basePrice = sarToYer(price, sarRate)
+            if (basePrice <= 0) {
+                skipped++
+                return@forEach
+            }
+            items.add(
+                InventoryItem(
+                    id = nextId++,
+                    code = code,
+                    brand = brand.take(30),
+                    description = desc.take(180),
+                    basePrice = basePrice,
+                    qty = 1,
+                )
+            )
+        }
+        // Prefer the strict parser's exact rows when available; otherwise keep the tolerant output.
+        val strict = PdfInventoryParser.parseText(normalized, startId, sarRate)
+        return if (strict.items.size >= items.size && strict.items.isNotEmpty()) strict else ParsedInventory(items, skipped)
     }
 }

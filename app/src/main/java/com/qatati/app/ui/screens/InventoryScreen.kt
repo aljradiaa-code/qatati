@@ -28,6 +28,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.Inventory2
 import androidx.compose.material.icons.rounded.Search
@@ -56,8 +57,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.qatati.app.data.AiClient
+import com.qatati.app.data.AppSettings
 import com.qatati.app.data.ImportOutcome
 import com.qatati.app.data.InventoryItem
+import com.qatati.app.data.InventorySearch
 import com.qatati.app.data.PROFIT_PERCENT
 import com.qatati.app.data.customerPrice
 import com.qatati.app.data.formatNumber
@@ -78,6 +82,7 @@ private const val MAX_VISIBLE_ROWS = 150
 fun InventoryScreen(
     inventory: List<InventoryItem>,
     sarRate: Double,
+    settings: AppSettings,
     onAddMany: (List<InventoryItem>) -> Unit,
     onAddItem: (InventoryItem) -> Unit,
     onToast: (String) -> Unit,
@@ -112,12 +117,76 @@ fun InventoryScreen(
         }
     }
 
-    val filtered = remember(inventory, query) {
+    // Local smart search: instant, normalized Arabic, synonyms and typo tolerance.
+    val searchIndex = remember(inventory) { InventorySearch.buildIndex(inventory) }
+    val trimmedQuery = query.trim()
+    val localResults = remember(searchIndex, trimmedQuery) {
+        if (trimmedQuery.isEmpty()) inventory else InventorySearch.search(searchIndex, trimmedQuery)
+    }
+    var aiResults by remember { mutableStateOf<List<InventoryItem>?>(null) }
+    var aiNote by remember { mutableStateOf<String?>(null) }
+    var aiError by remember { mutableStateOf<String?>(null) }
+    var aiQuery by remember { mutableStateOf("") }
+    var aiLoading by remember { mutableStateOf(false) }
+    val showingAi = aiResults != null && aiQuery == trimmedQuery
+    val filtered = if (showingAi) aiResults.orEmpty() else localResults
+
+    fun resetAiState() {
+        aiResults = null
+        aiNote = null
+        aiError = null
+    }
+
+    fun runAiSearch() {
         val q = query.trim()
-        if (q.isEmpty()) inventory else inventory.filter { item ->
-            item.description.contains(q, ignoreCase = true) ||
-                item.code.contains(q, ignoreCase = true) ||
-                item.brand.contains(q, ignoreCase = true)
+        if (q.isEmpty()) {
+            onToast("اكتب اسم القطعة المطلوبة أولاً")
+            return
+        }
+        if (aiLoading) return
+        if (settings.apiKey.isBlank() || settings.model.isBlank()) {
+            onToast("أضف مفتاح API وموديل الذكاء الاصطناعي من الإعدادات لتفعيل البحث الذكي")
+            return
+        }
+        val candidates = InventorySearch.candidates(searchIndex, q, 36)
+        if (candidates.isEmpty()) {
+            aiError = "لا توجد نتائج قريبة في المخزون ليرتبها الذكاء الاصطناعي"
+            aiResults = null
+            aiNote = null
+            onToast(aiError!!)
+            return
+        }
+        aiLoading = true
+        aiError = null
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                AiClient.smartSearchInventory(
+                    baseUrl = settings.baseUrl,
+                    apiKey = settings.apiKey,
+                    model = settings.model,
+                    query = q,
+                    candidates = candidates,
+                )
+            }
+            result.onSuccess { (ids, note) ->
+                val byId = candidates.associateBy { it.id }
+                val ordered = ids.mapNotNull { byId[it] }
+                if (query.trim() == q && ordered.isNotEmpty()) {
+                    aiResults = ordered
+                    aiNote = note
+                    aiQuery = q
+                    aiError = null
+                    onToast("البحث الذكي وجد ${ordered.size} نتيجة مناسبة")
+                }
+            }.onFailure { e ->
+                if (query.trim() == q) {
+                    aiError = e.message ?: "تعذر البحث الذكي"
+                    resetAiState()
+                    aiError = e.message ?: "تعذر البحث الذكي"
+                }
+                onToast("تعذر البحث الذكي: ${e.message ?: "خطأ غير معروف"} — النتائج المحلية ظاهرة")
+            }
+            aiLoading = false
         }
     }
 
@@ -170,6 +239,7 @@ fun InventoryScreen(
                                 "text/*",
                                 "application/csv",
                                 "application/vnd.ms-excel",
+                                "image/*",
                                 "*/*",
                             )
                         )
@@ -200,14 +270,14 @@ fun InventoryScreen(
                     }
                     Spacer(Modifier.height(8.dp))
                     Text(
-                        text = if (importing) "جاري قراءة الملف واستيراد القطع..." else "اضغط لاختيار ملف المخزون",
+                        text = if (importing) "جاري قراءة الملف واستيراد القطع..." else "اضغط لاختيار ملف أو صورة للمخزون",
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.Bold,
                         color = scheme.onSurface,
                     )
                     Spacer(Modifier.height(3.dp))
                     Text(
-                        text = "استيراد Excel (xlsx) أو PDF أو CSV — أسعار Excel/PDF بالريال السعودي تُحوَّل بسعر الصرف ثم يضاف ربح $PROFIT_PERCENT%",
+                        text = "استيراد Excel (xlsx) أو PDF أو صور (OCR) أو CSV — أسعار Excel/PDF/الصور بالريال السعودي تُحوَّل بسعر الصرف ثم يضاف ربح $PROFIT_PERCENT%",
                         style = MaterialTheme.typography.labelSmall,
                         color = scheme.onSurfaceVariant,
                         textAlign = TextAlign.Center,
@@ -215,7 +285,7 @@ fun InventoryScreen(
                     )
                     Spacer(Modifier.height(8.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                        listOf("Excel", "PDF", "CSV", "TXT").forEach { label ->
+                        listOf("Excel", "PDF", "صور OCR", "CSV", "TXT").forEach { label ->
                             Surface(
                                 shape = RoundedCornerShape(6.dp),
                                 color = scheme.surfaceVariant,
@@ -286,7 +356,10 @@ fun InventoryScreen(
                     Spacer(Modifier.width(8.dp))
                     BasicTextField(
                         value = query,
-                        onValueChange = { query = it },
+                        onValueChange = { newValue ->
+                            query = newValue
+                            if (newValue.trim() != aiQuery) resetAiState()
+                        },
                         modifier = Modifier
                             .weight(1f)
                             .padding(vertical = 12.dp),
@@ -310,13 +383,95 @@ fun InventoryScreen(
             }
         }
 
-        item { Spacer(Modifier.height(12.dp)) }
+        item { Spacer(Modifier.height(8.dp)) }
+
+        // AI smart search controls
+        item {
+            GradientButton(
+                text = if (aiLoading) "جاري البحث الذكي بالذكاء الاصطناعي..." else "بحث ذكي بالذكاء الاصطناعي",
+                icon = Icons.Rounded.AutoAwesome,
+                onClick = { runAiSearch() },
+                enabled = !aiLoading && !importing,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Spacer(Modifier.height(5.dp))
+            Text(
+                text = "البحث المحلي يفهم المرادفات والأخطاء الإملائية فوراً · البحث الذكي يرتب أفضل النتائج بالذكاء الاصطناعي",
+                style = MaterialTheme.typography.labelSmall,
+                color = scheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+                lineHeight = 16.sp,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+
+        item { Spacer(Modifier.height(10.dp)) }
+
+        if (trimmedQuery.isNotEmpty()) {
+            item {
+                Column(modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = "النتائج: ${formatNumber(filtered.size.toLong())}" +
+                                if (showingAi) " · مرتبة بالذكاء الاصطناعي" else " · بحث محلي ذكي",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (showingAi) scheme.primary else scheme.onSurfaceVariant,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (showingAi) {
+                            Text(
+                                text = "عرض النتائج المحلية",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = scheme.primary,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable { resetAiState() }
+                                    .padding(horizontal = 6.dp, vertical = 4.dp),
+                            )
+                        }
+                    }
+                    if (showingAi && !aiNote.isNullOrBlank()) {
+                        Spacer(Modifier.height(3.dp))
+                        Text(
+                            text = "ملاحظة الذكاء الاصطناعي: ${aiNote.orEmpty()}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = scheme.onSurfaceVariant,
+                            lineHeight = 16.sp,
+                        )
+                    }
+                    if (showingAi) {
+                        Spacer(Modifier.height(3.dp))
+                        Text(
+                            text = "نتائج الذكاء الاصطناعي معتمدة على المرشحين من البحث المحلي داخل المخزون · الربح $PROFIT_PERCENT% مضاف في الأسعار المعروضة",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = scheme.onSurfaceVariant,
+                            lineHeight = 16.sp,
+                        )
+                    }
+                    if (!aiError.isNullOrBlank()) {
+                        Spacer(Modifier.height(3.dp))
+                        Text(
+                            text = "تعذر البحث الذكي: ${aiError.orEmpty()} — تظهر النتائج المحلية.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = scheme.error,
+                            lineHeight = 16.sp,
+                        )
+                    }
+                }
+            }
+        }
 
         if (filtered.isEmpty()) {
             item {
                 SoftCard(modifier = Modifier.fillMaxWidth()) {
                     Text(
-                        text = "لا توجد قطع مطابقة. أضف قطعة يدوياً أو استورد ملف Excel / PDF / CSV.",
+                        text = "لا توجد قطع مطابقة. جرّب كلمات أقل أو وصفاً آخر، أو أضف قطعة يدوياً أو استورد ملف Excel / PDF / صورة (OCR) / CSV.",
                         style = MaterialTheme.typography.bodySmall,
                         color = scheme.onSurfaceVariant,
                     )

@@ -53,6 +53,10 @@ import com.qatati.app.data.InventoryItem
 import com.qatati.app.data.Order
 import com.qatati.app.data.PartLine
 import com.qatati.app.data.Supplier
+import com.qatati.app.data.TraderMatcher
+import com.qatati.app.data.categoryLabel
+import com.qatati.app.data.brandLabel
+import com.qatati.app.data.specialtyLabel
 import com.qatati.app.ui.components.GhostButton
 import com.qatati.app.ui.components.GradientButton
 import com.qatati.app.ui.screens.HomeScreen
@@ -63,6 +67,9 @@ import com.qatati.app.ui.screens.TradersScreen
 import com.qatati.app.ui.theme.QatatiTheme
 import com.qatati.app.util.normalizePhone
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -87,6 +94,9 @@ fun QatatiApp(repo: AppRepository) {
         }
     }
 
+    val activeOrders = orders.filter { it.status != "ignored" }
+    val ignoredOrders = orders.filter { it.status == "ignored" }
+
     fun refreshInbox() {
         val inbox = repo.readInbox()
         if (inbox.isEmpty()) {
@@ -98,20 +108,25 @@ fun QatatiApp(repo: AppRepository) {
         if (canUseAi) showToast("جاري تحليل ${inbox.size} رسالة بالذكاء الاصطناعي...")
         scope.launch {
             val analyzed = withContext(Dispatchers.IO) {
-                inbox.map { message ->
-                    val parsed = if (canUseAi) {
-                        runCatching {
-                            AiClient.parseOrder(
-                                baseUrl = currentSettings.baseUrl,
-                                apiKey = currentSettings.apiKey,
-                                model = currentSettings.model,
-                                message = message.body,
-                            ).getOrNull()
-                        }.getOrNull()
-                    } else {
-                        null
-                    }
-                    Triple(message, parsed, message.body.take(160))
+                // Parse all new messages in parallel so one slow model call doesn't serialize the rest.
+                coroutineScope {
+                    inbox.map { message ->
+                        async {
+                            val parsed = if (canUseAi) {
+                                runCatching {
+                                    AiClient.parseOrder(
+                                        baseUrl = currentSettings.baseUrl,
+                                        apiKey = currentSettings.apiKey,
+                                        model = currentSettings.model,
+                                        message = message.body,
+                                    ).getOrNull()
+                                }.getOrNull()
+                            } else {
+                                null
+                            }
+                            Triple(message, parsed, message.body.take(160))
+                        }
+                    }.awaitAll()
                 }
             }
             var nextId = (orders.maxOfOrNull { it.id } ?: 1041) + 1
@@ -188,7 +203,7 @@ fun QatatiApp(repo: AppRepository) {
                         onSelect = { key ->
                             screen = key
                             if (key == "order" && selectedOrderId == null) {
-                                selectedOrderId = orders.firstOrNull()?.id
+                                selectedOrderId = orders.firstOrNull { it.status != "ignored" }?.id
                             }
                         },
                     )
@@ -201,7 +216,8 @@ fun QatatiApp(repo: AppRepository) {
                 ) {
                     when (screen) {
                         "home" -> HomeScreen(
-                            orders = orders,
+                            orders = activeOrders,
+                            ignoredOrders = ignoredOrders,
                             settings = settings,
                             darkTheme = darkTheme,
                             onToggleTheme = { darkTheme = !darkTheme },
@@ -211,23 +227,67 @@ fun QatatiApp(repo: AppRepository) {
                                 screen = "order"
                             },
                             onGoOrders = {
-                                selectedOrderId = orders.firstOrNull()?.id
+                                selectedOrderId = activeOrders.firstOrNull()?.id
                                 screen = "order"
                             },
                             onGoTraders = { screen = "traders" },
                             onGoInventory = { screen = "inventory" },
                             onGoSettings = { screen = "settings" },
+                            onRestoreOrder = { id ->
+                                val restored = orders.map {
+                                    if (it.id == id) {
+                                        it.copy(status = if (it.offers.isNotEmpty()) "ready" else "new")
+                                    } else {
+                                        it
+                                    }
+                                }
+                                orders = restored
+                                repo.saveOrders(restored)
+                                showToast("تمت استعادة الطلب #$id إلى الطلبات النشطة")
+                            },
+                            onDeleteOrder = { id ->
+                                val remaining = orders.filterNot { it.id == id }
+                                orders = remaining
+                                repo.saveOrders(remaining)
+                                if (selectedOrderId == id) {
+                                    selectedOrderId = remaining.firstOrNull { it.status != "ignored" }?.id
+                                }
+                                showToast("تم حذف الطلب #$id نهائياً")
+                            },
                         )
 
                         "order" -> {
-                            val order = orders.firstOrNull { it.id == selectedOrderId } ?: orders.firstOrNull()
+                            val order = orders.firstOrNull { it.id == selectedOrderId }
+                                ?: orders.firstOrNull { it.status != "ignored" }
+                                ?: orders.firstOrNull()
                             if (order != null) {
                                 OrderScreen(
                                     order = order,
+                                    suppliers = suppliers,
+                                    settings = settings,
                                     onBack = { screen = "home" },
                                     onUpdateOrder = { updated ->
                                         orders = orders.map { if (it.id == updated.id) updated else it }
                                         repo.saveOrders(orders)
+                                    },
+                                    onIgnore = {
+                                        val updatedOrders = orders.map {
+                                            if (it.id == order.id) it.copy(status = "ignored") else it
+                                        }
+                                        orders = updatedOrders
+                                        repo.saveOrders(updatedOrders)
+                                        selectedOrderId = updatedOrders.firstOrNull { it.status != "ignored" }?.id
+                                        screen = "home"
+                                        showToast("تم تجاهل الطلب #${order.id} — يمكنك استعادته من الرئيسية")
+                                    },
+                                    onDelete = {
+                                        val remaining = orders.filterNot { it.id == order.id }
+                                        orders = remaining
+                                        repo.saveOrders(remaining)
+                                        selectedOrderId = remaining.firstOrNull { it.status != "ignored" }?.id
+                                            ?: remaining.firstOrNull()?.id
+                                        screen = "home"
+                                        showToast("تم حذف الطلب #${order.id} نهائياً")
                                     },
                                     onToast = { showToast(it) },
                                 )
@@ -244,15 +304,23 @@ fun QatatiApp(repo: AppRepository) {
                                 val imported = contacts
                                     .filter { (_, phone) -> phone.isNotBlank() && phone !in existing }
                                     .map { (name, phone) ->
+                                        val category = TraderMatcher.autoCategory(name)
+                                        val brands = TraderMatcher.autoBrands(name)
+                                        val specialties = TraderMatcher.autoSpecialties(name)
                                         Supplier(
                                             id = nextId++,
                                             name = name,
                                             phone = phone,
-                                            type = "new",
-                                            tags = listOf("جهة اتصال"),
+                                            type = if (category == "dismantle") "dismantle" else "new",
+                                            tags = listOf("جهة اتصال", categoryLabel(category)) +
+                                                brands.map { brandLabel(it) } +
+                                                specialties.map { specialtyLabel(it) },
                                             city = "—",
                                             rating = "—",
                                             response = "جديد",
+                                            category = category,
+                                            brands = brands,
+                                            specialties = specialties,
                                         )
                                     }
                                 if (imported.isEmpty()) {
@@ -260,7 +328,7 @@ fun QatatiApp(repo: AppRepository) {
                                 } else {
                                     suppliers = imported + suppliers
                                     repo.saveSuppliers(suppliers)
-                                    showToast("تم استيراد ${imported.size} جهة اتصال")
+                                    showToast("تم استيراد ${imported.size} جهة اتصال مع تصنيف تلقائي حسب الاسم (عدّل التصنيف عند الحاجة)")
                                 }
                             },
                             onAddSupplier = { supplier ->
@@ -274,6 +342,7 @@ fun QatatiApp(repo: AppRepository) {
                         "inventory" -> InventoryScreen(
                             inventory = inventory,
                             sarRate = settings.sarToYerRate,
+                            settings = settings,
                             onAddMany = { items ->
                                 inventory = items + inventory
                                 repo.saveInventory(inventory)

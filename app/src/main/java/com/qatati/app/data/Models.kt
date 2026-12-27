@@ -33,6 +33,11 @@ data class Order(
     val status: String = "searching",
     val confidence: Int = 92,
     val traderCount: Int = 0,
+    /** Customer reply phrased by the AI (already validated) and the extra raise % it was priced with. */
+    val aiReply: String? = null,
+    val aiReplyRaise: Int = 0,
+    /** AI analysis text for the trader offers (null → show local summary / generate). */
+    val aiOfferAnalysis: String? = null,
 )
 
 data class InventoryItem(
@@ -53,6 +58,12 @@ data class Supplier(
     val city: String,
     val rating: String,
     val response: String,
+    /** wholesale / retail / dismantle */
+    val category: String = CATEGORY_RETAIL,
+    /** toyota and/or hyundai_kia */
+    val brands: List<String> = emptyList(),
+    /** engine / electrical / body / suspension / brakes / cooling / filters / general */
+    val specialties: List<String> = emptyList(),
 )
 
 data class AppSettings(
@@ -71,6 +82,16 @@ data class AppSettings(
     val emergencyStopped: Boolean = false,
     /** Yemeni Rial per 1 Saudi Riyal — used when importing trader Excel / PDF price sheets. */
     val sarToYerRate: Double = 140.2,
+)
+
+/** One trader offer extracted from a free-text WhatsApp message by the AI. */
+data class ParsedOffer(
+    val traderName: String,
+    val traderPhone: String = "",
+    val basePrice: Long,
+    val condition: String = "—",
+    val city: String = "—",
+    val note: String = "",
 )
 
 /** Order fields extracted from a customer's free-text message by the AI model. */
@@ -116,12 +137,14 @@ fun statusLabel(status: String): String = when (status) {
     "searching" -> "جاري البحث"
     "ready" -> "جاهز للرد"
     "sent" -> "تم الإرسال"
+    "ignored" -> "متجاهل"
     else -> "جاري البحث"
 }
 
 fun statusProgress(status: String): Float = when (status) {
     "new" -> 0.18f
     "searching" -> 0.62f
+    "ignored" -> 0f
     else -> 1f
 }
 
@@ -151,4 +174,35 @@ fun buildReplyText(order: Order, extraRaisePercent: Int = 0): String {
     lines.add("الإجمالي: ${formatYer(total)}")
     lines.add("الأسعار بالريال اليمني.")
     return lines.joinToString("\n")
+}
+
+/** Local (no-network) offer summary shown instantly; AI can replace it with deeper analysis. */
+fun localOfferAnalysis(offers: List<Offer>): String {
+    if (offers.isEmpty()) return "لم تصل عروض بعد."
+    val best = offers.minByOrNull { it.basePrice }!!
+    val highest = offers.maxByOrNull { it.basePrice }!!
+    val lines = mutableListOf<String>()
+    lines.add(
+        "أفضل عرض: ${best.traderName} — ${formatYer(customerPrice(best.basePrice))} للعميل " +
+            "(سعر التاجر ${formatNumber(best.basePrice)} ر.ي)"
+    )
+    if (offers.size > 1) {
+        val diff = highest.basePrice - best.basePrice
+        val diffText = if (diff > 0) {
+            " · الفرق عن أعلى عرض: ${formatYer(customerPrice(diff))} للعميل"
+        } else {
+            " · كل العروض بنفس السعر"
+        }
+        lines.add("عدد العروض: ${offers.size}$diffText")
+    } else {
+        lines.add("عدد العروض: 1")
+    }
+    return lines.joinToString("\n")
+}
+
+/** WhatsApp inquiry text sent to a trader asking for prices of the order's parts. */
+fun orderInquiryText(order: Order): String {
+    val parts = order.parts.joinToString("\n") { "• ${it.name}" }
+    val engine = if (order.engine.isNotBlank() && order.engine != "—") " · المحرك: ${order.engine}" else ""
+    return "السلام عليكم، أبغى أسعار القطع التالية:\n$parts\nالسيارة: ${order.vehicle}$engine"
 }

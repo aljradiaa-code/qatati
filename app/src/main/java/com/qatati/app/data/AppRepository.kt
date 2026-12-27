@@ -80,7 +80,8 @@ class AppRepository(context: Context) {
             val arr = JSONArray(raw)
             val result = mutableListOf<Order>()
             for (i in 0 until arr.length()) result.add(parseOrder(arr.getJSONObject(i)))
-            if (result.isEmpty()) seedOrders() else result
+            // An empty array means the user deleted all orders — do not re-seed.
+            result
         } catch (_: Exception) {
             seedOrders()
         }
@@ -125,6 +126,9 @@ class AppRepository(context: Context) {
             .put("status", order.status)
             .put("confidence", order.confidence)
             .put("traderCount", order.traderCount)
+            .put("aiReply", order.aiReply ?: JSONObject.NULL)
+            .put("aiReplyRaise", order.aiReplyRaise)
+            .put("aiOfferAnalysis", order.aiOfferAnalysis ?: JSONObject.NULL)
     }
 
     private fun parseOrder(o: JSONObject): Order {
@@ -164,6 +168,17 @@ class AppRepository(context: Context) {
             status = o.optString("status", "searching"),
             confidence = o.optInt("confidence", 92),
             traderCount = o.optInt("traderCount", 0),
+            aiReply = if (o.has("aiReply") && !o.isNull("aiReply")) {
+                o.optString("aiReply").takeIf { it.isNotBlank() }
+            } else {
+                null
+            },
+            aiReplyRaise = o.optInt("aiReplyRaise", 0),
+            aiOfferAnalysis = if (o.has("aiOfferAnalysis") && !o.isNull("aiOfferAnalysis")) {
+                o.optString("aiOfferAnalysis").takeIf { it.isNotBlank() }
+            } else {
+                null
+            },
         )
     }
 
@@ -255,6 +270,17 @@ class AppRepository(context: Context) {
 
     // ---------- Suppliers ----------
 
+    private fun readStringList(arr: JSONArray?): List<String> {
+        val out = mutableListOf<String>()
+        if (arr != null) {
+            for (j in 0 until arr.length()) {
+                val v = arr.optString(j).trim()
+                if (v.isNotBlank()) out.add(v)
+            }
+        }
+        return out
+    }
+
     fun loadSuppliers(): List<Supplier> {
         val raw = prefs.getString("suppliers", null)
         if (raw == null) {
@@ -267,19 +293,43 @@ class AppRepository(context: Context) {
             val result = mutableListOf<Supplier>()
             for (i in 0 until arr.length()) {
                 val o = arr.getJSONObject(i)
-                val tags = mutableListOf<String>()
-                val tagsArr = o.optJSONArray("tags") ?: JSONArray()
-                for (j in 0 until tagsArr.length()) tags.add(tagsArr.optString(j))
+                val tags = readStringList(o.optJSONArray("tags"))
+                val name = o.optString("name")
+                val phone = o.optString("phone")
+                val legacyType = o.optString("type", "new")
+                // Old records (v1.1 and earlier) had only type/tags: derive the new
+                // category/brands/specialties so the trader matching works after update.
+                val hasNewFields = o.has("category")
+                val seedDefaults = if (hasNewFields) null else TraderMatcher.seedDefaultsForPhone(phone)
+                val category = when {
+                    hasNewFields && o.optString("category").isNotBlank() -> o.optString("category")
+                    seedDefaults != null -> seedDefaults.category
+                    else -> TraderMatcher.legacyCategory(legacyType, tags, name)
+                }
+                val inferredText = name + " " + tags.joinToString(" ")
+                val brands = when {
+                    hasNewFields -> readStringList(o.optJSONArray("brands"))
+                    seedDefaults != null -> seedDefaults.brands
+                    else -> TraderMatcher.autoBrands(inferredText)
+                }
+                val specialties = when {
+                    hasNewFields -> readStringList(o.optJSONArray("specialties"))
+                    seedDefaults != null -> seedDefaults.specialties
+                    else -> TraderMatcher.autoSpecialties(inferredText)
+                }
                 result.add(
                     Supplier(
                         id = o.optInt("id"),
-                        name = o.optString("name"),
-                        phone = o.optString("phone"),
-                        type = o.optString("type", "new"),
+                        name = name,
+                        phone = phone,
+                        type = legacyType,
                         tags = tags,
                         city = o.optString("city"),
                         rating = o.optString("rating", "—"),
                         response = o.optString("response", "—"),
+                        category = category,
+                        brands = brands,
+                        specialties = specialties,
                     )
                 )
             }
@@ -302,6 +352,9 @@ class AppRepository(context: Context) {
                     .put("city", s.city)
                     .put("rating", s.rating)
                     .put("response", s.response)
+                    .put("category", s.category)
+                    .put("brands", JSONArray(s.brands))
+                    .put("specialties", JSONArray(s.specialties))
             )
         }
         prefs.edit().putString("suppliers", arr.toString()).apply()

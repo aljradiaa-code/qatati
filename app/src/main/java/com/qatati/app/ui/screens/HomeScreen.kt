@@ -29,11 +29,16 @@ import androidx.compose.material.icons.rounded.ReceiptLong
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -63,6 +68,7 @@ import com.qatati.app.ui.components.SoftCard
 @Composable
 fun HomeScreen(
     orders: List<Order>,
+    ignoredOrders: List<Order>,
     settings: AppSettings,
     darkTheme: Boolean,
     onToggleTheme: () -> Unit,
@@ -72,11 +78,14 @@ fun HomeScreen(
     onGoTraders: () -> Unit,
     onGoInventory: () -> Unit,
     onGoSettings: () -> Unit,
+    onRestoreOrder: (Int) -> Unit,
+    onDeleteOrder: (Int) -> Unit,
 ) {
     val scheme = MaterialTheme.colorScheme
     val latest = orders.firstOrNull()
     val waiting = orders.count { it.status == "new" || it.status == "searching" }
     val ready = orders.count { it.status == "ready" }
+    var pendingDelete by remember { mutableStateOf<Order?>(null) }
 
     Column(
         modifier = Modifier
@@ -343,6 +352,63 @@ fun HomeScreen(
             }
         }
 
+        if (ignoredOrders.isNotEmpty()) {
+            SectionHead(title = "الطلبات المتجاهلة (${ignoredOrders.size})")
+            ignoredOrders.forEach { ignored ->
+                SoftCard(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 8.dp),
+                    padding = 12.dp,
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "${ignored.customerName} · طلب #${ignored.id}",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = scheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = "${ignored.vehicle} · ${ignored.parts.joinToString("، ") { it.name }.take(80)}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = scheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Pill(
+                            text = "متجاهل",
+                            containerColor = scheme.surfaceVariant,
+                            contentColor = scheme.onSurfaceVariant,
+                        )
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        GhostButton(
+                            text = "استعادة الطلب",
+                            onClick = { onRestoreOrder(ignored.id) },
+                            modifier = Modifier.weight(1f),
+                        )
+                        GhostButton(
+                            text = "حذف نهائي",
+                            onClick = { pendingDelete = ignored },
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+            }
+        }
+
         SectionHead(title = "إجراءات سريعة")
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -369,6 +435,46 @@ fun HomeScreen(
         }
 
         Spacer(Modifier.height(26.dp))
+    }
+
+    pendingDelete?.let { target ->
+        AlertDialog(
+            onDismissRequest = { pendingDelete = null },
+            containerColor = scheme.surface,
+            shape = RoundedCornerShape(24.dp),
+            title = {
+                Text(
+                    text = "حذف الطلب #${target.id} نهائياً؟",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = scheme.error,
+                )
+            },
+            text = {
+                Text(
+                    text = "سيُحذف الطلب «${target.customerName}» وجميع عروضه نهائياً ولا يمكن التراجع. يمكنك بدلاً من ذلك استعادة الطلب وإبقاءه متجاهلاً.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = scheme.onSurfaceVariant,
+                    lineHeight = 20.sp,
+                )
+            },
+            confirmButton = {
+                GradientButton(
+                    text = "حذف نهائي",
+                    onClick = {
+                        val id = target.id
+                        pendingDelete = null
+                        onDeleteOrder(id)
+                    },
+                )
+            },
+            dismissButton = {
+                GhostButton(
+                    text = "إلغاء",
+                    onClick = { pendingDelete = null },
+                )
+            },
+        )
     }
 }
 

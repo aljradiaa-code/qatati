@@ -11,8 +11,19 @@ android {
         applicationId = "com.qatati.app"
         minSdk = 24
         targetSdk = 36
-        versionCode = 2
-        versionName = "1.1"
+        versionCode = 3
+        versionName = "1.2"
+
+        ndk {
+            // OCR native library is bundled for 32/64-bit ARM phones only.
+            abiFilters.add("arm64-v8a")
+            abiFilters.add("armeabi-v7a")
+        }
+    }
+
+    androidResources {
+        // Traineddata is copied from assets at first OCR run; keep it uncompressed.
+        noCompress.add("traineddata")
     }
 
     signingConfigs {
@@ -57,5 +68,6 @@ dependencies {
     implementation(libs.androidx.compose.material3)
     implementation(libs.androidx.compose.material.icons.extended)
     implementation(libs.pdfbox.android)
+    implementation(libs.tesseract4android)
     debugImplementation(libs.androidx.compose.ui.tooling)
 }
