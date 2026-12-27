@@ -70,6 +70,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+/** How many trader cards are composed at once; the rest are reachable by searching. */
+private const val MAX_VISIBLE_TRADERS = 150
+
 @Composable
 fun TradersScreen(
     suppliers: List<Supplier>,
@@ -301,7 +304,9 @@ fun TradersScreen(
                 )
             }
         } else {
-            filtered.forEachIndexed { index, supplier ->
+            // Cap composed cards so a phone book import of thousands of contacts stays smooth.
+            val shown = filtered.take(MAX_VISIBLE_TRADERS)
+            shown.forEachIndexed { index, supplier ->
                 SupplierCard(
                     supplier = supplier,
                     toneIndex = index,
@@ -310,6 +315,17 @@ fun TradersScreen(
                         onToast("تم فتح محادثة واتساب مع ${supplier.name}")
                     },
                 )
+            }
+            if (filtered.size > MAX_VISIBLE_TRADERS) {
+                SoftCard(modifier = Modifier.fillMaxWidth()) {
+                    Text(
+                        text = "عرض أول $MAX_VISIBLE_TRADERS من أصل ${filtered.size} تاجر — اكتب في البحث لتضييق النتائج.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = scheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
             }
         }
 

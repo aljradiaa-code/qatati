@@ -174,7 +174,11 @@ fun HomeScreen(
                             modifier = Modifier.size(14.dp),
                         )
                         Text(
-                            text = if (settings.emergencyStopped) "الإرسال متوقف مؤقتاً" else "الذكاء الاصطناعي يعمل",
+                            text = when {
+                                settings.emergencyStopped -> "الإرسال متوقف مؤقتاً"
+                                settings.apiKey.isNotBlank() -> "الذكاء الاصطناعي جاهز"
+                                else -> "أضف مفتاح API من الإعدادات"
+                            },
                             style = MaterialTheme.typography.labelSmall,
                             color = if (settings.emergencyStopped) scheme.error else scheme.primary,
                             fontWeight = FontWeight.Bold,
@@ -192,7 +196,7 @@ fun HomeScreen(
                                     .background(scheme.primary)
                             )
                             Text(
-                                text = "مباشر",
+                                text = if (settings.apiKey.isNotBlank()) "مباشر" else "غير مُعد",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = scheme.onSurfaceVariant,
                                 fontWeight = FontWeight.Bold,

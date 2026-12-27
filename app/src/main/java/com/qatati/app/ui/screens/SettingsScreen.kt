@@ -2,6 +2,7 @@ package com.qatati.app.ui.screens
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -68,7 +69,9 @@ import com.qatati.app.ui.components.GhostButton
 import com.qatati.app.ui.components.Pill
 import com.qatati.app.ui.components.ScreenIconBadge
 import com.qatati.app.ui.components.SoftCard
+import com.qatati.app.util.areAppNotificationsEnabled
 import com.qatati.app.util.isNotificationListenerEnabled
+import com.qatati.app.util.openAppNotificationSettings
 import com.qatati.app.util.openNotificationListenerSettings
 
 @Composable
@@ -99,9 +102,30 @@ fun SettingsScreen(
         onToast(if (granted) "تم منح إذن جهات الاتصال" else "لم يتم منح إذن جهات الاتصال")
     }
 
+    val notificationsPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        resumeTick++
+        if (granted) {
+            onToast("تم منح إذن الإشعارات")
+        } else {
+            onToast("لم يتم منح إذن الإشعارات")
+            openAppNotificationSettings(context)
+        }
+    }
+
     val notificationEnabled = remember(resumeTick) { isNotificationListenerEnabled(context) }
+    val notificationsEnabled = remember(resumeTick) { areAppNotificationsEnabled(context) }
     val contactsEnabled = remember(resumeTick) {
         ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED
+    }
+
+    // Exchange rate (Yemeni Rial per 1 Saudi Riyal) used for Excel/PDF inventory import.
+    var rateText by remember {
+        mutableStateOf(
+            if (settings.sarToYerRate % 1.0 == 0.0) settings.sarToYerRate.toLong().toString()
+            else settings.sarToYerRate.toString()
+        )
     }
 
     val runTest: () -> Unit = {
@@ -339,7 +363,21 @@ fun SettingsScreen(
                 checked = settings.approveCustomer,
                 onToggle = { onSettingsChange(settings.copy(approveCustomer = !settings.approveCustomer)) },
             )
-            Spacer(Modifier.height(4.dp))
+            Spacer(Modifier.height(6.dp))
+            LabeledField(
+                label = "سعر صرف الريال السعودي (ر.ي لكل 1 ر.س) — لاستيراد Excel/PDF",
+                value = rateText,
+                onValueChange = { input ->
+                    val cleaned = input.replace(",", ".").filter { it.isDigit() || it == '.' }
+                    rateText = cleaned
+                    val parsed = cleaned.toDoubleOrNull()
+                    if (parsed != null && parsed > 0) {
+                        onSettingsChange(settings.copy(sarToYerRate = parsed))
+                    }
+                },
+                placeholder = "140.2",
+            )
+            Spacer(Modifier.height(6.dp))
             Text(
                 text = "أوقات العمل: ${settings.workStart} – ${settings.workEnd} · العملة: الريال اليمني · هامش الربح الثابت: $PROFIT_PERCENT% · يتم إيقاف الإرسال تلقائياً عند أي خطأ متكرر من واتساب.",
                 style = MaterialTheme.typography.labelSmall,
@@ -375,6 +413,19 @@ fun SettingsScreen(
                 title = "الاستماع لإشعارات واتساب",
                 enabled = notificationEnabled,
                 onClick = { openNotificationListenerSettings(context) },
+            )
+            PermissionRow(
+                title = "إشعارات التطبيق",
+                enabled = notificationsEnabled,
+                onClick = {
+                    if (notificationsEnabled) {
+                        openAppNotificationSettings(context)
+                    } else if (Build.VERSION.SDK_INT >= 33) {
+                        notificationsPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    } else {
+                        openAppNotificationSettings(context)
+                    }
+                },
             )
             PermissionRow(
                 title = "قراءة جهات الاتصال للتجار",

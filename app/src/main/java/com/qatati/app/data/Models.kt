@@ -56,8 +56,8 @@ data class Supplier(
 )
 
 data class AppSettings(
-    val baseUrl: String = "https://api.openai.com/v1",
-    val model: String = "gpt-4.1-mini",
+    val baseUrl: String = "https://api.numes.ai/api/v1",
+    val model: String = "deepseek/deepseek-v4.1-flash:free",
     val apiKey: String = "",
     val perContactMinutes: Int = 5,
     val globalPerMinute: Int = 10,
@@ -69,6 +69,16 @@ data class AppSettings(
     val workStart: String = "08:00",
     val workEnd: String = "21:00",
     val emergencyStopped: Boolean = false,
+    /** Yemeni Rial per 1 Saudi Riyal — used when importing trader Excel / PDF price sheets. */
+    val sarToYerRate: Double = 140.2,
+)
+
+/** Order fields extracted from a customer's free-text message by the AI model. */
+data class ParsedOrder(
+    val customerName: String? = null,
+    val vehicle: String = "",
+    val engine: String = "",
+    val parts: List<String> = emptyList(),
 )
 
 data class IncomingMessage(

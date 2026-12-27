@@ -3,10 +3,12 @@ package com.qatati.app.data
 import android.content.Context
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 
 class AppRepository(context: Context) {
     private val prefs = context.applicationContext
         .getSharedPreferences("qatati_store", Context.MODE_PRIVATE)
+    private val inventoryFile = File(context.applicationContext.filesDir, "inventory.tsv")
 
     private companion object {
         const val SEED_VERSION = 2
@@ -25,8 +27,8 @@ class AppRepository(context: Context) {
         return try {
             val o = JSONObject(raw)
             AppSettings(
-                baseUrl = o.optString("baseUrl", "https://api.openai.com/v1"),
-                model = o.optString("model", "gpt-4.1-mini"),
+                baseUrl = o.optString("baseUrl", "https://api.numes.ai/api/v1"),
+                model = o.optString("model", "deepseek/deepseek-v4.1-flash:free"),
                 apiKey = o.optString("apiKey", ""),
                 perContactMinutes = o.optInt("perContactMinutes", 5),
                 globalPerMinute = o.optInt("globalPerMinute", 10),
@@ -38,6 +40,7 @@ class AppRepository(context: Context) {
                 workStart = o.optString("workStart", "08:00"),
                 workEnd = o.optString("workEnd", "21:00"),
                 emergencyStopped = o.optBoolean("emergencyStopped", false),
+                sarToYerRate = o.optDouble("sarToYerRate", 140.2).let { if (it > 0) it else 140.2 },
             )
         } catch (_: Exception) {
             AppSettings()
@@ -59,6 +62,7 @@ class AppRepository(context: Context) {
             .put("workStart", settings.workStart)
             .put("workEnd", settings.workEnd)
             .put("emergencyStopped", settings.emergencyStopped)
+            .put("sarToYerRate", settings.sarToYerRate)
         prefs.edit().putString("settings", o.toString()).apply()
     }
 
@@ -163,51 +167,90 @@ class AppRepository(context: Context) {
         )
     }
 
-    // ---------- Inventory ----------
+    // ---------- Inventory (stored in a tab-separated file so thousands of rows stay fast) ----------
 
     fun loadInventory(): List<InventoryItem> {
-        val raw = prefs.getString("inventory", null)
-        if (raw == null || seedIsStale()) {
-            val seeded = seedInventory()
-            saveInventory(seeded)
-            return seeded
-        }
-        return try {
-            val arr = JSONArray(raw)
-            val result = mutableListOf<InventoryItem>()
-            for (i in 0 until arr.length()) {
-                val o = arr.getJSONObject(i)
-                result.add(
-                    InventoryItem(
-                        id = o.optInt("id"),
-                        code = o.optString("code"),
-                        brand = o.optString("brand"),
-                        description = o.optString("description"),
-                        basePrice = o.optLong("basePrice"),
-                        qty = o.optInt("qty", 1),
-                    )
-                )
+        if (inventoryFile.exists()) {
+            try {
+                val items = ArrayList<InventoryItem>()
+                inventoryFile.bufferedReader(Charsets.UTF_8).useLines { lines ->
+                    lines.forEach { line ->
+                        if (line.isBlank()) return@forEach
+                        val p = line.split('\t')
+                        if (p.size < 6) return@forEach
+                        val basePrice = p[4].toLongOrNull() ?: return@forEach
+                        items.add(
+                            InventoryItem(
+                                id = p[0].toIntOrNull() ?: (items.size + 1),
+                                code = p[1],
+                                brand = p[2],
+                                description = p[3].replace("\\n", "\n"),
+                                basePrice = basePrice,
+                                qty = p[5].toIntOrNull() ?: 1,
+                            )
+                        )
+                    }
+                }
+                if (items.isNotEmpty()) return items
+            } catch (_: Exception) {
+                // fall through to seed
             }
-            if (result.isEmpty()) seedInventory() else result
-        } catch (_: Exception) {
-            seedInventory()
         }
+        // Migration from the old SharedPreferences inventory (or fresh install → seed).
+        val raw = prefs.getString("inventory", null)
+        val result = if (raw == null) {
+            seedInventory()
+        } else {
+            try {
+                val arr = JSONArray(raw)
+                val migrated = ArrayList<InventoryItem>()
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    migrated.add(
+                        InventoryItem(
+                            id = o.optInt("id"),
+                            code = o.optString("code"),
+                            brand = o.optString("brand"),
+                            description = o.optString("description"),
+                            basePrice = o.optLong("basePrice"),
+                            qty = o.optInt("qty", 1),
+                        )
+                    )
+                }
+                if (migrated.isEmpty()) seedInventory() else migrated
+            } catch (_: Exception) {
+                seedInventory()
+            }
+        }
+        saveInventory(result)
+        return result
     }
 
     fun saveInventory(items: List<InventoryItem>) {
-        val arr = JSONArray()
-        items.forEach { item ->
-            arr.put(
-                JSONObject()
-                    .put("id", item.id)
-                    .put("code", item.code)
-                    .put("brand", item.brand)
-                    .put("description", item.description)
-                    .put("basePrice", item.basePrice)
-                    .put("qty", item.qty)
-            )
+        try {
+            val tmp = File(inventoryFile.parentFile, "inventory.tsv.tmp")
+            tmp.bufferedWriter(Charsets.UTF_8).use { w ->
+                items.forEach { item ->
+                    w.write(item.id.toString())
+                    w.write("\t")
+                    w.write(item.code.replace("\t", " ").replace("\n", " "))
+                    w.write("\t")
+                    w.write(item.brand.replace("\t", " ").replace("\n", " "))
+                    w.write("\t")
+                    w.write(item.description.replace("\t", " ").replace("\r", " ").replace("\n", "\\n"))
+                    w.write("\t")
+                    w.write(item.basePrice.toString())
+                    w.write("\t")
+                    w.write(item.qty.toString())
+                    w.write("\n")
+                }
+            }
+            if (inventoryFile.exists()) inventoryFile.delete()
+            tmp.renameTo(inventoryFile)
+            prefs.edit().remove("inventory").apply()
+        } catch (_: Exception) {
+            // Never crash the UI because of a failed disk write
         }
-        prefs.edit().putString("inventory", arr.toString()).apply()
     }
 
     // ---------- Suppliers ----------

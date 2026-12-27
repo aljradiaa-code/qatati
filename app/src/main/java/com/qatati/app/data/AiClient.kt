@@ -36,6 +36,65 @@ object AiClient {
     }
 
     /**
+     * Asks the configured model to extract a car-parts order (customer, vehicle, engine, parts)
+     * from a free-text customer message. Returns parsed fields or a failure with a readable reason.
+     */
+    fun parseOrder(
+        baseUrl: String,
+        apiKey: String,
+        model: String,
+        message: String,
+    ): Result<ParsedOrder> {
+        if (apiKey.isBlank()) return Result.failure(Exception("أضف مفتاح API من الإعدادات"))
+        if (model.isBlank()) return Result.failure(Exception("أدخل اسم الموديل في الإعدادات"))
+        val system = """
+            أنت محلل طلبات قطع غيار سيارات في اليمن. استخرج من رسالة العميل بيانات الطلب وأعد JSON فقط دون أي نص إضافي.
+            المفاتيح المطلوبة:
+            - "customerName": اسم العميل إن ذُكر وإلا سلسلة فارغة.
+            - "vehicle": نوع السيارة والموديل إن ذُكرا (مثال: "سانتافي 2001") وإلا سلسلة فارغة.
+            - "engine": سعة أو نوع المحرك إن ذُكر وإلا سلسلة فارغة.
+            - "parts": مصفوفة نصوص بأسماء قطع الغيار المطلوبة كما كتبها العميل، كل قطعة عنصر مستقل.
+            لا تخترع قطعاً غير مذكورة، ولا تضف أسعاراً.
+        """.trimIndent()
+        return chat(baseUrl, apiKey, model, system, message).mapCatching { content ->
+            val json = extractJsonObject(content)
+            val o = JSONObject(json)
+            val parts = mutableListOf<String>()
+            val arr = o.optJSONArray("parts")
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val item = arr.opt(i)
+                    val name = when (item) {
+                        is JSONObject -> item.optString("name").ifBlank { item.optString("desc") }
+                        is String -> item
+                        else -> item?.toString().orEmpty()
+                    }.trim()
+                    if (name.isNotBlank()) parts.add(name.take(160))
+                }
+            }
+            if (parts.isEmpty()) throw IllegalStateException("لم يتم استخراج قطع من الرسالة")
+            ParsedOrder(
+                customerName = o.optString("customerName").trim().takeIf { it.isNotBlank() },
+                vehicle = o.optString("vehicle").trim().take(80),
+                engine = o.optString("engine").trim().take(80),
+                parts = parts.take(40),
+            )
+        }
+    }
+
+    private fun extractJsonObject(content: String): String {
+        var text = content.trim()
+        if (text.startsWith("```")) {
+            text = text.removePrefix("```json").removePrefix("```").trim()
+            if (text.endsWith("```")) text = text.removeSuffix("```").trim()
+        }
+        val start = text.indexOf('{')
+        val end = text.lastIndexOf('}')
+        if (start < 0 || end <= start) throw IllegalStateException("رد الموديل ليس JSON صالحاً")
+        return text.substring(start, end + 1)
+    }
+
+    /**
      * Sends a chat completion to an OpenAI-compatible provider.
      * Returns the assistant text on success.
      */

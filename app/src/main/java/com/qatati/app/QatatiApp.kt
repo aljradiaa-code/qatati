@@ -46,6 +46,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import com.qatati.app.data.AiClient
 import com.qatati.app.data.AppRepository
 import com.qatati.app.data.AppSettings
 import com.qatati.app.data.InventoryItem
@@ -61,7 +62,9 @@ import com.qatati.app.ui.screens.SettingsScreen
 import com.qatati.app.ui.screens.TradersScreen
 import com.qatati.app.ui.theme.QatatiTheme
 import com.qatati.app.util.normalizePhone
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @Composable
 fun QatatiApp(repo: AppRepository) {
@@ -90,29 +93,62 @@ fun QatatiApp(repo: AppRepository) {
             showToast("لا توجد رسائل واتساب جديدة")
             return
         }
-        var nextId = (orders.maxOfOrNull { it.id } ?: 1041) + 1
-        val created = inbox.map { message ->
-            Order(
-                id = nextId++,
-                customerName = message.title.ifBlank { "عميل واتساب" },
-                customerPhone = "",
-                timeLabel = "الآن",
-                vehicle = "من رسالة واتساب",
-                engine = "—",
-                message = message.body,
-                parts = listOf(PartLine(message.body.take(120))),
-                offers = emptyList(),
-                status = "new",
-                confidence = 0,
-                traderCount = 0,
-            )
+        val currentSettings = settings
+        val canUseAi = currentSettings.apiKey.isNotBlank() && currentSettings.model.isNotBlank()
+        if (canUseAi) showToast("جاري تحليل ${inbox.size} رسالة بالذكاء الاصطناعي...")
+        scope.launch {
+            val analyzed = withContext(Dispatchers.IO) {
+                inbox.map { message ->
+                    val parsed = if (canUseAi) {
+                        runCatching {
+                            AiClient.parseOrder(
+                                baseUrl = currentSettings.baseUrl,
+                                apiKey = currentSettings.apiKey,
+                                model = currentSettings.model,
+                                message = message.body,
+                            ).getOrNull()
+                        }.getOrNull()
+                    } else {
+                        null
+                    }
+                    Triple(message, parsed, message.body.take(160))
+                }
+            }
+            var nextId = (orders.maxOfOrNull { it.id } ?: 1041) + 1
+            var aiUsed = 0
+            var aiFailed = 0
+            val created = analyzed.map { (message, parsed, raw) ->
+                if (parsed != null) aiUsed++ else if (canUseAi) aiFailed++
+                val parts = (parsed?.parts?.takeIf { it.isNotEmpty() } ?: fallbackParts(raw)).map { PartLine(it) }
+                Order(
+                    id = nextId++,
+                    customerName = parsed?.customerName?.takeIf { it.isNotBlank() }
+                        ?: message.title.ifBlank { "عميل واتساب" },
+                    customerPhone = "",
+                    timeLabel = "الآن",
+                    vehicle = parsed?.vehicle?.takeIf { it.isNotBlank() } ?: "غير محدد",
+                    engine = parsed?.engine?.takeIf { it.isNotBlank() } ?: "—",
+                    message = message.body,
+                    parts = parts,
+                    offers = emptyList(),
+                    status = "new",
+                    confidence = if (parsed != null) 96 else 70,
+                    traderCount = 0,
+                )
+            }
+            val updated = created + orders
+            orders = updated
+            repo.saveOrders(updated)
+            repo.clearInbox()
+            selectedOrderId = created.first().id
+            val suffix = when {
+                aiUsed > 0 && aiFailed > 0 -> " · الذكاء الاصطناعي: $aiUsed نجحت، $aiFailed فشلت (استخراج محلي)"
+                aiUsed > 0 -> " · حُللت بالذكاء الاصطناعي"
+                aiFailed > 0 -> " · تعذر الذكاء الاصطناعي، تم الاستخراج المحلي"
+                else -> ""
+            }
+            showToast("وصلت ${inbox.size} رسالة واتساب جديدة$suffix")
         }
-        val updated = created + orders
-        orders = updated
-        repo.saveOrders(updated)
-        repo.clearInbox()
-        selectedOrderId = created.first().id
-        showToast("وصلت ${inbox.size} رسالة واتساب جديدة")
     }
 
     QatatiTheme(darkTheme = darkTheme) {
@@ -237,6 +273,7 @@ fun QatatiApp(repo: AppRepository) {
 
                         "inventory" -> InventoryScreen(
                             inventory = inventory,
+                            sarRate = settings.sarToYerRate,
                             onAddMany = { items ->
                                 inventory = items + inventory
                                 repo.saveInventory(inventory)
@@ -353,3 +390,11 @@ private fun EmptyOrder(onGoHome: () -> Unit) {
         )
     }
 }
+
+/** Simple local fallback splitter used when AI is not configured or a request fails. */
+private fun fallbackParts(body: String): List<String> =
+    body.split(Regex("[،,؛;\\n]+|\\s+و(?=\\S)"))
+        .map { it.trim().trim('.', '!', '؟', '?') }
+        .filter { it.length > 1 }
+        .take(12)
+        .ifEmpty { listOf(body.take(120)) }
