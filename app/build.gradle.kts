@@ -15,11 +15,25 @@ android {
         versionName = "1.0"
     }
 
+    signingConfigs {
+        // Fixed debug keystore committed to the repo so local builds and GitHub Actions
+        // produce APKs with the same signature (updates install over each other).
+        // Debug-only key: replace with your own private keystore before publishing.
+        create("qatati") {
+            storeFile = rootProject.file("app/qatati-debug.keystore")
+            storePassword = "qatati2026"
+            keyAlias = "qatati"
+            keyPassword = "qatati2026"
+        }
+    }
+
     buildTypes {
+        debug {
+            signingConfig = signingConfigs.getByName("qatati")
+        }
         release {
             isMinifyEnabled = false
-            // Signed with the debug key so the release APK installs too; use your own key to publish
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.getByName("qatati")
         }
     }
     compileOptions {
