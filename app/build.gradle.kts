@@ -11,8 +11,8 @@ android {
         applicationId = "com.qatati.app"
         minSdk = 24
         targetSdk = 36
-        versionCode = 3
-        versionName = "1.2"
+        versionCode = 4
+        versionName = "1.3"
 
         ndk {
             // OCR native library is bundled for 32/64-bit ARM phones only.

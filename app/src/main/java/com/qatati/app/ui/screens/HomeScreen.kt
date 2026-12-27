@@ -51,6 +51,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.qatati.app.data.AppSettings
+import com.qatati.app.data.CaptureEvent
 import com.qatati.app.data.Order
 import com.qatati.app.data.bestOfferSalePrice
 import com.qatati.app.data.formatYer
@@ -69,6 +70,8 @@ import com.qatati.app.ui.components.SoftCard
 fun HomeScreen(
     orders: List<Order>,
     ignoredOrders: List<Order>,
+    captureLog: List<CaptureEvent> = emptyList(),
+    pendingCount: Int = 0,
     settings: AppSettings,
     darkTheme: Boolean,
     onToggleTheme: () -> Unit,
@@ -83,7 +86,7 @@ fun HomeScreen(
 ) {
     val scheme = MaterialTheme.colorScheme
     val latest = orders.firstOrNull()
-    val waiting = orders.count { it.status == "new" || it.status == "searching" }
+    val waiting = orders.count { it.status == "new" || it.status == "searching" || it.status == "waiting_vehicle" }
     val ready = orders.count { it.status == "ready" }
     var pendingDelete by remember { mutableStateOf<Order?>(null) }
 
@@ -222,11 +225,20 @@ fun HomeScreen(
                 )
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    text = "عندك ${orders.size} طلبات اليوم. أقدر أبدأ البحث عن القطع فوراً والأسعار بالريال اليمني.",
+                    text = "عندك ${orders.size} طلبات اليوم. ألتقط طلبات القطع من المحادثات الفردية، أفحص المخزون، وأرسل للتجار المتخصصين تلقائياً — والأسعار بالريال اليمني.",
                     style = MaterialTheme.typography.bodySmall,
                     color = scheme.onSurfaceVariant,
                     lineHeight = 20.sp,
                 )
+                if (pendingCount > 0) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = "⏳ $pendingCount رسالة تلقائية بانتظار الإرسال عبر واتساب",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = scheme.tertiary,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
                 Spacer(Modifier.height(14.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -337,7 +349,7 @@ fun HomeScreen(
         if (orders.isEmpty()) {
             SoftCard(modifier = Modifier.fillMaxWidth()) {
                 Text(
-                    text = "لا توجد طلبات بعد. فعّل استماع إشعارات واتساب من الإعدادات لالتقاط الرسائل الجديدة تلقائياً.",
+                    text = "لا توجد طلبات بعد. فعّل استماع إشعارات واتساب وخدمة الإرسال التلقائي من الإعدادات، وسيُلتقط أي طلب قطع جديد تلقائياً.",
                     style = MaterialTheme.typography.bodySmall,
                     color = scheme.onSurfaceVariant,
                 )
@@ -404,6 +416,60 @@ fun HomeScreen(
                             onClick = { pendingDelete = ignored },
                             modifier = Modifier.weight(1f),
                         )
+                    }
+                }
+            }
+        }
+
+        SectionHead(
+            title = "سجل الالتقاط التلقائي",
+            actionText = if (captureLog.isNotEmpty()) "آخر ${captureLog.size} حدث" else null,
+        )
+        if (captureLog.isEmpty()) {
+            SoftCard(modifier = Modifier.fillMaxWidth()) {
+                Text(
+                    text = "سيظهر هنا كل طلب قطة أو رسالة مجموعة تم تجاهلها أو إرسال تلقائي لتاجر أو رد تلقائي بطلب نوع السيارة.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = scheme.onSurfaceVariant,
+                )
+            }
+        } else {
+            captureLog.take(8).forEach { event ->
+                val (container, content, label) = when (event.type) {
+                    CaptureEvent.TYPE_OK -> Triple(scheme.secondaryContainer, scheme.onSecondaryContainer, "تم")
+                    CaptureEvent.TYPE_WARN -> Triple(scheme.tertiaryContainer, scheme.onTertiaryContainer, "تنبيه")
+                    else -> Triple(scheme.surfaceVariant, scheme.onSurfaceVariant, "تُجوهل")
+                }
+                SoftCard(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 7.dp),
+                    padding = 11.dp,
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = event.title,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = scheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = event.detail,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = scheme.onSurfaceVariant,
+                                lineHeight = 16.sp,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Pill(text = label, containerColor = container, contentColor = content)
                     }
                 }
             }

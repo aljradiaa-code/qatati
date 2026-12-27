@@ -46,17 +46,17 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import com.qatati.app.data.AiClient
+import android.content.Context
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.qatati.app.automation.SendCoordinator
 import com.qatati.app.data.AppRepository
 import com.qatati.app.data.AppSettings
-import com.qatati.app.data.InventoryItem
-import com.qatati.app.data.Order
-import com.qatati.app.data.PartLine
-import com.qatati.app.data.Supplier
-import com.qatati.app.data.TraderMatcher
-import com.qatati.app.data.categoryLabel
-import com.qatati.app.data.brandLabel
-import com.qatati.app.data.specialtyLabel
+import com.qatati.app.data.AutomationEngine
+import com.qatati.app.data.CaptureEvent
 import com.qatati.app.ui.components.GhostButton
 import com.qatati.app.ui.components.GradientButton
 import com.qatati.app.ui.screens.HomeScreen
@@ -67,9 +67,6 @@ import com.qatati.app.ui.screens.TradersScreen
 import com.qatati.app.ui.theme.QatatiTheme
 import com.qatati.app.util.normalizePhone
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -83,9 +80,34 @@ fun QatatiApp(repo: AppRepository) {
     var inventory by remember { mutableStateOf(repo.loadInventory()) }
     var suppliers by remember { mutableStateOf(repo.loadSuppliers()) }
     var settings by remember { mutableStateOf(repo.loadSettings()) }
+    var captureLog by remember { mutableStateOf(repo.loadCaptureLog()) }
+    var pendingCount by remember { mutableStateOf(repo.pendingSends().size) }
 
+    val context = LocalContext.current
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
+
+    fun reloadFromRepo() {
+        orders = repo.loadOrders()
+        inventory = repo.loadInventory()
+        suppliers = repo.loadSuppliers()
+        captureLog = repo.loadCaptureLog()
+        pendingCount = repo.pendingSends().size
+    }
+
+    // The notification listener may run the automatic pipeline in the background while the
+    // app is open; reload persisted state whenever the app/screen resumes or changes.
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, screen) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                reloadFromRepo()
+                SendCoordinator.dispatchPending(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     fun showToast(message: String) {
         scope.launch {
@@ -98,71 +120,21 @@ fun QatatiApp(repo: AppRepository) {
     val ignoredOrders = orders.filter { it.status == "ignored" }
 
     fun refreshInbox() {
-        val inbox = repo.readInbox()
-        if (inbox.isEmpty()) {
-            showToast("لا توجد رسائل واتساب جديدة")
+        if (repo.readInbox().isEmpty() && repo.pendingSends().isEmpty()) {
+            // Still run the engine in case a captured message is mid-processing, then report.
+            scope.launch {
+                val summary = withContext(Dispatchers.IO) { AutomationEngine.processInbox(context) }
+                reloadFromRepo()
+                showToast(summary.arabicSummary())
+            }
             return
         }
-        val currentSettings = settings
-        val canUseAi = currentSettings.apiKey.isNotBlank() && currentSettings.model.isNotBlank()
-        if (canUseAi) showToast("جاري تحليل ${inbox.size} رسالة بالذكاء الاصطناعي...")
         scope.launch {
-            val analyzed = withContext(Dispatchers.IO) {
-                // Parse all new messages in parallel so one slow model call doesn't serialize the rest.
-                coroutineScope {
-                    inbox.map { message ->
-                        async {
-                            val parsed = if (canUseAi) {
-                                runCatching {
-                                    AiClient.parseOrder(
-                                        baseUrl = currentSettings.baseUrl,
-                                        apiKey = currentSettings.apiKey,
-                                        model = currentSettings.model,
-                                        message = message.body,
-                                    ).getOrNull()
-                                }.getOrNull()
-                            } else {
-                                null
-                            }
-                            Triple(message, parsed, message.body.take(160))
-                        }
-                    }.awaitAll()
-                }
-            }
-            var nextId = (orders.maxOfOrNull { it.id } ?: 1041) + 1
-            var aiUsed = 0
-            var aiFailed = 0
-            val created = analyzed.map { (message, parsed, raw) ->
-                if (parsed != null) aiUsed++ else if (canUseAi) aiFailed++
-                val parts = (parsed?.parts?.takeIf { it.isNotEmpty() } ?: fallbackParts(raw)).map { PartLine(it) }
-                Order(
-                    id = nextId++,
-                    customerName = parsed?.customerName?.takeIf { it.isNotBlank() }
-                        ?: message.title.ifBlank { "عميل واتساب" },
-                    customerPhone = "",
-                    timeLabel = "الآن",
-                    vehicle = parsed?.vehicle?.takeIf { it.isNotBlank() } ?: "غير محدد",
-                    engine = parsed?.engine?.takeIf { it.isNotBlank() } ?: "—",
-                    message = message.body,
-                    parts = parts,
-                    offers = emptyList(),
-                    status = "new",
-                    confidence = if (parsed != null) 96 else 70,
-                    traderCount = 0,
-                )
-            }
-            val updated = created + orders
-            orders = updated
-            repo.saveOrders(updated)
-            repo.clearInbox()
-            selectedOrderId = created.first().id
-            val suffix = when {
-                aiUsed > 0 && aiFailed > 0 -> " · الذكاء الاصطناعي: $aiUsed نجحت، $aiFailed فشلت (استخراج محلي)"
-                aiUsed > 0 -> " · حُللت بالذكاء الاصطناعي"
-                aiFailed > 0 -> " · تعذر الذكاء الاصطناعي، تم الاستخراج المحلي"
-                else -> ""
-            }
-            showToast("وصلت ${inbox.size} رسالة واتساب جديدة$suffix")
+            val summary = withContext(Dispatchers.IO) { AutomationEngine.processInbox(context) }
+            reloadFromRepo()
+            SendCoordinator.dispatchPending(context)
+            showToast(summary.arabicSummary())
+            selectedOrderId = orders.firstOrNull { it.status != "ignored" }?.id ?: selectedOrderId
         }
     }
 
@@ -218,6 +190,8 @@ fun QatatiApp(repo: AppRepository) {
                         "home" -> HomeScreen(
                             orders = activeOrders,
                             ignoredOrders = ignoredOrders,
+                            captureLog = captureLog,
+                            pendingCount = pendingCount,
                             settings = settings,
                             darkTheme = darkTheme,
                             onToggleTheme = { darkTheme = !darkTheme },
@@ -298,43 +272,21 @@ fun QatatiApp(repo: AppRepository) {
 
                         "traders" -> TradersScreen(
                             suppliers = suppliers,
-                            onImportContacts = { contacts ->
-                                val existing = suppliers.map { normalizePhone(it.phone) }.toSet()
-                                var nextId = (suppliers.maxOfOrNull { it.id } ?: 0) + 1
-                                val imported = contacts
-                                    .filter { (_, phone) -> phone.isNotBlank() && phone !in existing }
-                                    .map { (name, phone) ->
-                                        val category = TraderMatcher.autoCategory(name)
-                                        val brands = TraderMatcher.autoBrands(name)
-                                        val specialties = TraderMatcher.autoSpecialties(name)
-                                        Supplier(
-                                            id = nextId++,
-                                            name = name,
-                                            phone = phone,
-                                            type = if (category == "dismantle") "dismantle" else "new",
-                                            tags = listOf("جهة اتصال", categoryLabel(category)) +
-                                                brands.map { brandLabel(it) } +
-                                                specialties.map { specialtyLabel(it) },
-                                            city = "—",
-                                            rating = "—",
-                                            response = "جديد",
-                                            category = category,
-                                            brands = brands,
-                                            specialties = specialties,
-                                        )
-                                    }
-                                if (imported.isEmpty()) {
-                                    showToast("كل جهات الاتصال مضافة مسبقاً")
-                                } else {
-                                    suppliers = imported + suppliers
-                                    repo.saveSuppliers(suppliers)
-                                    showToast("تم استيراد ${imported.size} جهة اتصال مع تصنيف تلقائي حسب الاسم (عدّل التصنيف عند الحاجة)")
-                                }
-                            },
                             onAddSupplier = { supplier ->
                                 suppliers = listOf(supplier) + suppliers
                                 repo.saveSuppliers(suppliers)
-                                showToast("تم حفظ التاجر ${supplier.name}")
+                                showToast("تم حفظ التاجر ${supplier.name} وقالب رسالته")
+                            },
+                            onUpdateSupplier = { supplier ->
+                                suppliers = suppliers.map { if (it.id == supplier.id) supplier else it }
+                                repo.saveSuppliers(suppliers)
+                                showToast("تم تحديث بيانات ${supplier.name}")
+                            },
+                            onDeleteSupplier = { id ->
+                                val target = suppliers.firstOrNull { it.id == id }
+                                suppliers = suppliers.filterNot { it.id == id }
+                                repo.saveSuppliers(suppliers)
+                                showToast("تم حذف ${target?.name ?: "التاجر"} من الدليل")
                             },
                             onToast = { showToast(it) },
                         )
@@ -352,11 +304,22 @@ fun QatatiApp(repo: AppRepository) {
                                 repo.saveInventory(inventory)
                                 showToast("تمت إضافة القطعة إلى المخزون")
                             },
+                            onDeleteItem = { id ->
+                                val target = inventory.firstOrNull { it.id == id }
+                                inventory = inventory.filterNot { it.id == id }
+                                repo.saveInventory(inventory)
+                                showToast("تم حذف القطعة ${target?.description?.take(30) ?: ""} من المخزون")
+                            },
                             onToast = { showToast(it) },
                         )
 
                         "settings" -> SettingsScreen(
                             settings = settings,
+                            pendingSendCount = pendingCount,
+                            onDispatchPending = {
+                                SendCoordinator.forceDispatch(context)
+                                showToast("جاري إرسال $pendingCount رسالة معلّقة عبر واتساب")
+                            },
                             onSettingsChange = { updated ->
                                 settings = updated
                                 repo.saveSettings(updated)
@@ -447,7 +410,7 @@ private fun EmptyOrder(onGoHome: () -> Unit) {
         )
         Spacer(Modifier.height(6.dp))
         Text(
-            text = "فعّل استماع إشعارات واتساب من الإعدادات ثم اضغط تحديث في الرئيسية.",
+            text = "فعّل استماع إشعارات واتساب من الإعدادات — الالتقاط يبدأ تلقائياً، ويظهر الطلب هنا فوراً.",
             style = MaterialTheme.typography.bodySmall,
             color = scheme.onSurfaceVariant,
             textAlign = TextAlign.Center,
@@ -459,11 +422,3 @@ private fun EmptyOrder(onGoHome: () -> Unit) {
         )
     }
 }
-
-/** Simple local fallback splitter used when AI is not configured or a request fails. */
-private fun fallbackParts(body: String): List<String> =
-    body.split(Regex("[،,؛;\\n]+|\\s+و(?=\\S)"))
-        .map { it.trim().trim('.', '!', '؟', '?') }
-        .filter { it.length > 1 }
-        .take(12)
-        .ifEmpty { listOf(body.take(120)) }

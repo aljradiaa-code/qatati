@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -26,10 +27,15 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Chat
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Contacts
+import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.People
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Star
-import androidx.compose.material.icons.rounded.Sync
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -37,6 +43,8 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -44,7 +52,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -61,6 +71,7 @@ import com.qatati.app.data.CATEGORY_DISMANTLE
 import com.qatati.app.data.CATEGORY_LABELS
 import com.qatati.app.data.CATEGORY_RETAIL
 import com.qatati.app.data.CATEGORY_WHOLESALE
+import com.qatati.app.data.DEFAULT_TRADER_TEMPLATE
 import com.qatati.app.data.SPECIALTY_LABELS
 import com.qatati.app.data.Supplier
 import com.qatati.app.data.TraderMatcher
@@ -71,6 +82,7 @@ import com.qatati.app.data.normalizeArabic
 import com.qatati.app.data.specialtyLabel
 import com.qatati.app.ui.components.Avatar
 import com.qatati.app.ui.components.CircleIconButton
+import com.qatati.app.ui.components.GhostButton
 import com.qatati.app.ui.components.GradientButton
 import com.qatati.app.ui.components.Pill
 import com.qatati.app.ui.components.ScreenIconBadge
@@ -88,8 +100,9 @@ private const val MAX_VISIBLE_TRADERS = 150
 @Composable
 fun TradersScreen(
     suppliers: List<Supplier>,
-    onImportContacts: (List<Pair<String, String>>) -> Unit,
     onAddSupplier: (Supplier) -> Unit,
+    onUpdateSupplier: (Supplier) -> Unit,
+    onDeleteSupplier: (Int) -> Unit,
     onToast: (String) -> Unit,
 ) {
     val scheme = MaterialTheme.colorScheme
@@ -98,15 +111,28 @@ fun TradersScreen(
     var filter by remember { mutableStateOf("all") }
     var brandFilter by remember { mutableStateOf("all") }
     var query by remember { mutableStateOf("") }
-    var showAddDialog by remember { mutableStateOf(false) }
 
-    val doImport: () -> Unit = {
+    var contacts by remember { mutableStateOf<List<Pair<String, String>>?>(null) }
+    var contactsLoading by remember { mutableStateOf(false) }
+    var showContactPicker by remember { mutableStateOf(false) }
+    var showForm by remember { mutableStateOf(false) }
+    var formSeed by remember { mutableIntStateOf(0) }
+    var editing by remember { mutableStateOf<Supplier?>(null) }
+    var prefillName by remember { mutableStateOf("") }
+    var prefillPhone by remember { mutableStateOf("") }
+    var pendingDelete by remember { mutableStateOf<Supplier?>(null) }
+
+    fun loadContactsAndOpen() {
+        if (contactsLoading) return
         scope.launch {
-            val contacts = withContext(Dispatchers.IO) { readPhoneContacts(context) }
-            if (contacts.isEmpty()) {
-                onToast("لم يتم العثور على جهات اتصال بأرقام صالحة")
+            contactsLoading = true
+            val list = withContext(Dispatchers.IO) { readPhoneContacts(context) }
+            contactsLoading = false
+            contacts = list
+            if (list.isEmpty()) {
+                onToast("لا توجد جهات اتصال بأرقام صالحة — تأكد من منح إذن جهات الاتصال")
             } else {
-                onImportContacts(contacts)
+                showContactPicker = true
             }
         }
     }
@@ -115,18 +141,43 @@ fun TradersScreen(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
         if (granted) {
-            doImport()
+            loadContactsAndOpen()
         } else {
-            onToast("نحتاج إذن جهات الاتصال لاستيراد أسماء التجار")
+            onToast("نحتاج إذن جهات الاتصال لعرض قائمة الهاتف عند الإضافة اليدوية فقط")
         }
     }
 
-    fun requestSync() {
+    fun openContactPicker() {
         val granted = ContextCompat.checkSelfPermission(
             context,
             Manifest.permission.READ_CONTACTS,
         ) == PackageManager.PERMISSION_GRANTED
-        if (granted) doImport() else permissionLauncher.launch(Manifest.permission.READ_CONTACTS)
+        if (granted) loadContactsAndOpen() else permissionLauncher.launch(Manifest.permission.READ_CONTACTS)
+    }
+
+    fun openBlankForm() {
+        editing = null
+        prefillName = ""
+        prefillPhone = ""
+        formSeed++
+        showForm = true
+    }
+
+    fun openEditForm(supplier: Supplier) {
+        editing = supplier
+        prefillName = supplier.name
+        prefillPhone = supplier.phone
+        formSeed++
+        showForm = true
+    }
+
+    fun onContactPicked(name: String, phone: String) {
+        editing = null
+        prefillName = name
+        prefillPhone = phone
+        formSeed++
+        showContactPicker = false
+        showForm = true
     }
 
     Column(
@@ -161,13 +212,15 @@ fun TradersScreen(
             CircleIconButton(
                 icon = Icons.Rounded.Add,
                 contentDescription = "إضافة تاجر",
-                onClick = { showAddDialog = true },
+                onClick = { openBlankForm() },
             )
         }
 
-        // Contacts sync card
+        // Manual add from phone contacts — NO automatic contacts sync.
         Surface(
-            onClick = { requestSync() },
+            onClick = {
+                if (contactsLoading) onToast("جاري تحميل جهات الاتصال...") else openContactPicker()
+            },
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(20.dp),
             color = scheme.surface,
@@ -186,7 +239,7 @@ fun TradersScreen(
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
-                        imageVector = Icons.Rounded.Sync,
+                        imageVector = Icons.Rounded.Contacts,
                         contentDescription = null,
                         tint = scheme.primary,
                         modifier = Modifier.size(20.dp),
@@ -194,19 +247,20 @@ fun TradersScreen(
                 }
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "مزامنة جهات الاتصال",
+                        text = if (contactsLoading) "جاري عرض جهات الاتصال..." else "إضافة تاجر من جهات الاتصال",
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.Bold,
                         color = scheme.onSurface,
                     )
                     Text(
-                        text = "استيراد الأسماء وتصنيفها تلقائياً (جملة / تجزئة / تشليح + السيارات والتخصص)",
+                        text = "اختيار يدوي لتاجر واحد، ثم تحديد تخصصه ونوعه (جملة/تجزئة) وقالب رسالته — بدون مزامنة تلقائية",
                         style = MaterialTheme.typography.labelSmall,
                         color = scheme.onSurfaceVariant,
+                        lineHeight = 16.sp,
                     )
                 }
                 Pill(
-                    text = "متصل",
+                    text = "يدوي",
                     containerColor = scheme.secondaryContainer,
                     contentColor = scheme.onSecondaryContainer,
                 )
@@ -315,6 +369,7 @@ fun TradersScreen(
                 normalizeArabic(supplier.name).contains(normalizedQuery) ||
                 normalizeArabic(supplier.city).contains(normalizedQuery) ||
                 normalizeArabic(supplier.tags.joinToString(" ")).contains(normalizedQuery) ||
+                normalizeArabic(supplier.template).contains(normalizedQuery) ||
                 normalizeArabic(categoryLabel(supplier.category)).contains(normalizedQuery) ||
                 supplier.brands.any {
                     normalizeArabic(it).contains(normalizedQuery) ||
@@ -337,22 +392,23 @@ fun TradersScreen(
         if (filtered.isEmpty()) {
             SoftCard(modifier = Modifier.fillMaxWidth()) {
                 Text(
-                    text = "لا توجد نتائج مطابقة. غيّر الفئة أو السيارة أو أضف تاجراً جديداً.",
+                    text = "لا توجد نتائج مطابقة. غيّر الفئة أو السيارة أو أضف تاجراً جديداً من جهات الاتصال.",
                     style = MaterialTheme.typography.bodySmall,
                     color = scheme.onSurfaceVariant,
                 )
             }
         } else {
-            // Cap composed cards so a phone book import of thousands of contacts stays smooth.
             val shown = filtered.take(MAX_VISIBLE_TRADERS)
             shown.forEachIndexed { index, supplier ->
                 SupplierCard(
                     supplier = supplier,
                     toneIndex = index,
-                    onClick = {
+                    onWhatsApp = {
                         openWhatsApp(context, supplier.phone, "السلام عليكم")
                         onToast("تم فتح محادثة واتساب مع ${supplier.name}")
                     },
+                    onEdit = { openEditForm(supplier) },
+                    onDelete = { pendingDelete = supplier },
                 )
             }
             if (filtered.size > MAX_VISIBLE_TRADERS) {
@@ -371,13 +427,75 @@ fun TradersScreen(
         Spacer(Modifier.height(26.dp))
     }
 
-    if (showAddDialog) {
-        AddSupplierDialog(
-            suppliers = suppliers,
-            onDismiss = { showAddDialog = false },
-            onAdd = { supplier ->
-                onAddSupplier(supplier)
-                showAddDialog = false
+    if (showContactPicker) {
+        val list = contacts.orEmpty()
+        ContactPickerDialog(
+            contacts = list,
+            existingPhones = suppliers.map { normalizePhone(it.phone) }.toSet(),
+            onDismiss = { showContactPicker = false },
+            onSelect = { name, phone -> onContactPicked(name, phone) },
+            onAlreadyAdded = { onToast("هذا الرقم مضاف مسبقاً — يمكنك تعديل بياناته من قائمة التجار") },
+        )
+    }
+
+    if (showForm) {
+        key(formSeed) {
+            val current = editing
+            SupplierFormDialog(
+                initial = current,
+                prefillName = prefillName,
+                prefillPhone = prefillPhone,
+                nextId = (suppliers.maxOfOrNull { it.id } ?: 0) + 1,
+                onPickContact = {
+                    showForm = false
+                    openContactPicker()
+                },
+                onDismiss = { showForm = false },
+                onSave = { supplier ->
+                    if (current == null) onAddSupplier(supplier) else onUpdateSupplier(supplier)
+                    showForm = false
+                },
+            )
+        }
+    }
+
+    pendingDelete?.let { target ->
+        AlertDialog(
+            onDismissRequest = { pendingDelete = null },
+            containerColor = scheme.surface,
+            shape = RoundedCornerShape(24.dp),
+            title = {
+                Text(
+                    text = "حذف التاجر «${target.name}»؟",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = scheme.error,
+                )
+            },
+            text = {
+                Text(
+                    text = "سيتم حذف التاجر من دليلك ولن يصل إليه أي طلب جديد. الطلبات والعروض السابقة لا تتأثر.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = scheme.onSurfaceVariant,
+                    lineHeight = 20.sp,
+                )
+            },
+            confirmButton = {
+                GradientButton(
+                    text = "حذف التاجر",
+                    icon = Icons.Rounded.Delete,
+                    onClick = {
+                        val id = target.id
+                        pendingDelete = null
+                        onDeleteSupplier(id)
+                    },
+                )
+            },
+            dismissButton = {
+                GhostButton(
+                    text = "إلغاء",
+                    onClick = { pendingDelete = null },
+                )
             },
         )
     }
@@ -415,7 +533,9 @@ private fun FilterPill(
 private fun SupplierCard(
     supplier: Supplier,
     toneIndex: Int,
-    onClick: () -> Unit,
+    onWhatsApp: () -> Unit,
+    onEdit: () -> Unit,
+    onDelete: () -> Unit,
 ) {
     val scheme = MaterialTheme.colorScheme
     val (catContainer, catContent) = when (supplier.category) {
@@ -428,12 +548,15 @@ private fun SupplierCard(
         supplier.specialties.take(4).forEach { add(specialtyLabel(it)) }
         if (isEmpty()) supplier.tags.take(2).forEach { add(it) }
     }
+    val templatePreview = supplier.template
+        .ifBlank { DEFAULT_TRADER_TEMPLATE }
+        .replace("\n", " ")
+        .trim()
     SoftCard(
         modifier = Modifier
             .fillMaxWidth()
             .padding(bottom = 8.dp),
         padding = 12.dp,
-        onClick = onClick,
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -507,23 +630,109 @@ private fun SupplierCard(
                 )
             }
         }
+
+        Spacer(Modifier.height(8.dp))
+        Text(
+            text = "القالب: $templatePreview",
+            style = MaterialTheme.typography.labelSmall,
+            color = scheme.onSurfaceVariant,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            lineHeight = 15.sp,
+        )
+        Spacer(Modifier.height(8.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            MiniActionButton(
+                label = "واتساب",
+                icon = Icons.Rounded.Chat,
+                container = scheme.primaryContainer,
+                content = scheme.onPrimaryContainer,
+                onClick = onWhatsApp,
+                modifier = Modifier.weight(1f),
+            )
+            MiniActionButton(
+                label = "تعديل",
+                icon = Icons.Rounded.Edit,
+                container = scheme.surfaceVariant,
+                content = scheme.onSurfaceVariant,
+                onClick = onEdit,
+                modifier = Modifier.weight(1f),
+            )
+            MiniActionButton(
+                label = "حذف",
+                icon = Icons.Rounded.Delete,
+                container = scheme.errorContainer,
+                content = scheme.onErrorContainer,
+                onClick = onDelete,
+                modifier = Modifier.weight(1f),
+            )
+        }
     }
 }
 
 @Composable
-private fun AddSupplierDialog(
-    suppliers: List<Supplier>,
+private fun MiniActionButton(
+    label: String,
+    icon: ImageVector,
+    container: Color,
+    content: Color,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        onClick = onClick,
+        modifier = modifier,
+        shape = RoundedCornerShape(10.dp),
+        color = container,
+    ) {
+        Row(
+            modifier = Modifier.padding(vertical = 7.dp, horizontal = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center,
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = content,
+                modifier = Modifier.size(14.dp),
+            )
+            Spacer(Modifier.width(4.dp))
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = content,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+            )
+        }
+    }
+}
+
+@Composable
+private fun ContactPickerDialog(
+    contacts: List<Pair<String, String>>,
+    existingPhones: Set<String>,
     onDismiss: () -> Unit,
-    onAdd: (Supplier) -> Unit,
+    onSelect: (name: String, phone: String) -> Unit,
+    onAlreadyAdded: () -> Unit,
 ) {
     val scheme = MaterialTheme.colorScheme
-    var name by remember { mutableStateOf("") }
-    var phone by remember { mutableStateOf("") }
-    var city by remember { mutableStateOf("") }
-    var specialty by remember { mutableStateOf("") }
-    var category by remember { mutableStateOf(CATEGORY_RETAIL) }
-    var selectedBrands by remember { mutableStateOf(setOf<String>()) }
-    var selectedSpecialties by remember { mutableStateOf(setOf<String>()) }
+    var search by remember { mutableStateOf("") }
+    val normalizedSearch = normalizeArabic(search)
+    val filtered = remember(contacts, normalizedSearch) {
+        if (normalizedSearch.isEmpty()) {
+            contacts
+        } else {
+            val digitsSearch = normalizePhone(search)
+            contacts.filter { (name, phone) ->
+                normalizeArabic(name).contains(normalizedSearch) ||
+                    (digitsSearch.isNotEmpty() && phone.contains(digitsSearch))
+            }
+        }
+    }
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -532,7 +741,182 @@ private fun AddSupplierDialog(
         Surface(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 24.dp),
+                .padding(horizontal = 14.dp, vertical = 22.dp),
+            shape = RoundedCornerShape(26.dp),
+            color = scheme.surface,
+            border = BorderStroke(1.dp, scheme.outlineVariant),
+            tonalElevation = 6.dp,
+        ) {
+            Column(modifier = Modifier.padding(16.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = "إضافة تاجر من جهات الاتصال",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.ExtraBold,
+                        color = scheme.onSurface,
+                    )
+                    CircleIconButton(
+                        icon = Icons.Rounded.Close,
+                        contentDescription = "إغلاق",
+                        onClick = onDismiss,
+                    )
+                }
+                Text(
+                    text = "اختيار يدوي من جهات هاتفك — لا توجد مزامنة تلقائية لجهات الاتصال. اختر تاجراً واحداً ثم حدد تخصصه ونوعه وقالبه.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = scheme.onSurfaceVariant,
+                    lineHeight = 17.sp,
+                )
+                Spacer(Modifier.height(10.dp))
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                    color = scheme.surfaceVariant.copy(alpha = 0.5f),
+                    border = BorderStroke(1.dp, scheme.outlineVariant),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Search,
+                            contentDescription = null,
+                            tint = scheme.onSurfaceVariant,
+                            modifier = Modifier.size(17.dp),
+                        )
+                        Spacer(Modifier.width(7.dp))
+                        BasicTextField(
+                            value = search,
+                            onValueChange = { search = it },
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(vertical = 10.dp),
+                            singleLine = true,
+                            textStyle = MaterialTheme.typography.bodySmall.copy(color = scheme.onSurface),
+                            cursorBrush = SolidColor(scheme.primary),
+                            decorationBox = { inner ->
+                                Box {
+                                    if (search.isEmpty()) {
+                                        Text(
+                                            text = "ابحث بالاسم أو الرقم...",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = scheme.onSurfaceVariant,
+                                        )
+                                    }
+                                    inner()
+                                }
+                            },
+                        )
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 430.dp)
+                        .verticalScroll(rememberScrollState()),
+                ) {
+                    if (filtered.isEmpty()) {
+                        Text(
+                            text = "لا يوجد جهة اتصال بهذا الاسم.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = scheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 22.dp),
+                        )
+                    } else {
+                        filtered.forEachIndexed { index, (name, phone) ->
+                            val exists = normalizePhone(phone) in existingPhones
+                            Surface(
+                                onClick = {
+                                    if (exists) onAlreadyAdded() else onSelect(name, phone)
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(bottom = 5.dp),
+                                shape = RoundedCornerShape(14.dp),
+                                color = scheme.surfaceVariant.copy(alpha = 0.35f),
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(9.dp),
+                                ) {
+                                    Avatar(text = initialsOf(name), size = 34.dp, toneIndex = index)
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = name,
+                                            style = MaterialTheme.typography.titleSmall,
+                                            fontWeight = FontWeight.Bold,
+                                            color = scheme.onSurface,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Text(
+                                            text = phone,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = scheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                        )
+                                    }
+                                    Pill(
+                                        text = if (exists) "مضاف" else "اختيار",
+                                        containerColor = if (exists) scheme.surfaceVariant else scheme.primaryContainer,
+                                        contentColor = if (exists) scheme.onSurfaceVariant else scheme.onPrimaryContainer,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                Spacer(Modifier.height(6.dp))
+                GhostButton(
+                    text = "إلغاء",
+                    onClick = onDismiss,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SupplierFormDialog(
+    initial: Supplier?,
+    prefillName: String,
+    prefillPhone: String,
+    nextId: Int,
+    onPickContact: () -> Unit,
+    onDismiss: () -> Unit,
+    onSave: (Supplier) -> Unit,
+) {
+    val scheme = MaterialTheme.colorScheme
+    var name by remember { mutableStateOf(initial?.name ?: prefillName) }
+    var phone by remember { mutableStateOf(initial?.phone ?: prefillPhone) }
+    var city by remember { mutableStateOf(initial?.city?.takeIf { it != "—" } ?: "") }
+    var specialtyNote by remember { mutableStateOf("") }
+    var category by remember { mutableStateOf(initial?.category ?: CATEGORY_RETAIL) }
+    var selectedBrands by remember { mutableStateOf(initial?.brands?.toSet() ?: emptySet()) }
+    var selectedSpecialties by remember { mutableStateOf(initial?.specialties?.toSet() ?: emptySet()) }
+    var template by remember {
+        mutableStateOf(initial?.template?.takeIf { it.isNotBlank() } ?: DEFAULT_TRADER_TEMPLATE)
+    }
+    var error by remember { mutableStateOf<String?>(null) }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 20.dp),
             shape = RoundedCornerShape(26.dp),
             color = scheme.surface,
             border = BorderStroke(1.dp, scheme.outlineVariant),
@@ -544,24 +928,40 @@ private fun AddSupplierDialog(
                     .verticalScroll(rememberScrollState()),
             ) {
                 Text(
-                    text = "إضافة تاجر أو مشلح",
+                    text = if (initial == null) "تخصيص التاجر الجديد" else "تعديل التاجر وتخصصه",
                     style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.ExtraBold,
                     color = scheme.onSurface,
                 )
+                if (name.isNotBlank()) {
+                    Text(
+                        text = "$name · $phone",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = scheme.onSurfaceVariant,
+                    )
+                }
+                if (initial == null) {
+                    Spacer(Modifier.height(8.dp))
+                    GhostButton(
+                        text = "اختيار الاسم والرقم من جهات الاتصال",
+                        icon = Icons.Rounded.Contacts,
+                        onClick = onPickContact,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
                 Spacer(Modifier.height(10.dp))
                 OutlinedTextField(
                     value = name,
-                    onValueChange = { name = it },
+                    onValueChange = { name = it; error = null },
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true,
-                    label = { Text("الاسم") },
+                    label = { Text("اسم التاجر") },
                     shape = RoundedCornerShape(14.dp),
                 )
                 Spacer(Modifier.height(8.dp))
                 OutlinedTextField(
                     value = phone,
-                    onValueChange = { phone = it },
+                    onValueChange = { phone = it; error = null },
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true,
                     label = { Text("رقم الواتساب (مع رمز الدولة)") },
@@ -573,13 +973,13 @@ private fun AddSupplierDialog(
                     onValueChange = { city = it },
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true,
-                    label = { Text("المدينة / المنطقة") },
+                    label = { Text("المدينة / المنطقة (اختياري)") },
                     shape = RoundedCornerShape(14.dp),
                 )
-                Spacer(Modifier.height(12.dp))
 
+                Spacer(Modifier.height(12.dp))
                 Text(
-                    text = "فئة التاجر",
+                    text = "نوع التعامل",
                     style = MaterialTheme.typography.labelSmall,
                     color = scheme.onSurfaceVariant,
                     fontWeight = FontWeight.Bold,
@@ -591,7 +991,7 @@ private fun AddSupplierDialog(
                 ) {
                     CATEGORY_LABELS.forEach { (key, label) ->
                         val selected = category == key
-                        Box(
+                        Column(
                             modifier = Modifier
                                 .weight(1f)
                                 .clip(RoundedCornerShape(12.dp))
@@ -602,8 +1002,8 @@ private fun AddSupplierDialog(
                                     RoundedCornerShape(12.dp),
                                 )
                                 .clickable { category = key }
-                                .padding(vertical = 9.dp),
-                            contentAlignment = Alignment.Center,
+                                .padding(vertical = 8.dp, horizontal = 4.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
                         ) {
                             Text(
                                 text = label,
@@ -612,13 +1012,24 @@ private fun AddSupplierDialog(
                                 fontWeight = FontWeight.Bold,
                                 textAlign = TextAlign.Center,
                             )
+                            Text(
+                                text = when (key) {
+                                    CATEGORY_WHOLESALE -> "مورد / جملة"
+                                    CATEGORY_RETAIL -> "قطعة بالتجزئة"
+                                    else -> "قطع مستعملة"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (selected) scheme.onPrimary.copy(alpha = 0.8f) else scheme.onSurfaceVariant,
+                                textAlign = TextAlign.Center,
+                                maxLines = 1,
+                            )
                         }
                     }
                 }
 
                 Spacer(Modifier.height(12.dp))
                 Text(
-                    text = "السيارات التي يخدمها (يمكن اختيار الاثنتين)",
+                    text = "السيارات التي يخدمها (التخصص حسب السيارة)",
                     style = MaterialTheme.typography.labelSmall,
                     color = scheme.onSurfaceVariant,
                     fontWeight = FontWeight.Bold,
@@ -659,7 +1070,7 @@ private fun AddSupplierDialog(
 
                 Spacer(Modifier.height(12.dp))
                 Text(
-                    text = "التخصصات (قطع الغيار التي يوفرها)",
+                    text = "التخصص (نوع القطعة) — اختر واحداً أو أكثر",
                     style = MaterialTheme.typography.labelSmall,
                     color = scheme.onSurfaceVariant,
                     fontWeight = FontWeight.Bold,
@@ -701,60 +1112,107 @@ private fun AddSupplierDialog(
                                 )
                             }
                         }
+                        if (rowSpecs.size == 1) Spacer(Modifier.weight(1f))
                     }
                 }
 
                 Spacer(Modifier.height(4.dp))
                 OutlinedTextField(
-                    value = specialty,
-                    onValueChange = { specialty = it },
+                    value = specialtyNote,
+                    onValueChange = { specialtyNote = it },
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true,
                     label = { Text("ملاحظة تخصص إضافية (اختياري)") },
                     shape = RoundedCornerShape(14.dp),
                 )
+
+                Spacer(Modifier.height(12.dp))
+                OutlinedTextField(
+                    value = template,
+                    onValueChange = { template = it; error = null },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("قالب الرسالة المرسلة تلقائياً لهذا التاجر") },
+                    minLines = 3,
+                    maxLines = 6,
+                    shape = RoundedCornerShape(14.dp),
+                )
+                Spacer(Modifier.height(4.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = "المتغيرات: {اسم_التاجر} · {السيارة} · {القطع} · {المحرك}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = scheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f),
+                        lineHeight = 15.sp,
+                    )
+                    Text(
+                        text = "القالب الافتراضي",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = scheme.primary,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable { template = DEFAULT_TRADER_TEMPLATE; error = null }
+                            .padding(horizontal = 6.dp, vertical = 4.dp),
+                    )
+                }
+
+                if (!error.isNullOrBlank()) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = error.orEmpty(),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = scheme.error,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+
                 Spacer(Modifier.height(14.dp))
                 GradientButton(
-                    text = "حفظ التاجر",
+                    text = if (initial == null) "إضافة التاجر" else "حفظ التعديلات",
                     onClick = {
-                        if (name.isBlank() || normalizePhone(phone).isBlank()) return@GradientButton
-                        val inferredText = "$name $specialty"
+                        if (name.isBlank() || normalizePhone(phone).length < 7) {
+                            error = "الاسم ورقم الواتساب الصحيح مطلوبان"
+                            return@GradientButton
+                        }
+                        if (template.isBlank()) {
+                            error = "اكتب قالب الرسالة المرسلة تلقائياً لهذا التاجر"
+                            return@GradientButton
+                        }
+                        val inferredText = "$name $specialtyNote"
                         val brands = selectedBrands.toList().ifEmpty {
                             TraderMatcher.detectBrands(inferredText).toList()
                         }
                         val specs = selectedSpecialties.toList().ifEmpty {
                             TraderMatcher.detectSpecialties(listOf(inferredText)).toList().ifEmpty { listOf("general") }
                         }
-                        onAdd(
+                        onSave(
                             Supplier(
-                                id = (suppliers.maxOfOrNull { it.id } ?: 0) + 1,
+                                id = initial?.id ?: nextId,
                                 name = name.trim(),
                                 phone = normalizePhone(phone),
                                 type = if (category == CATEGORY_DISMANTLE) "dismantle" else "new",
                                 tags = listOfNotNull(
                                     categoryLabel(category),
-                                    specialty.trim().takeIf { it.isNotBlank() },
+                                    specialtyNote.trim().takeIf { it.isNotBlank() },
                                 ),
                                 city = city.trim().ifBlank { "—" },
-                                rating = "—",
-                                response = "جديد",
+                                rating = initial?.rating ?: "—",
+                                response = initial?.response ?: "جديد",
                                 category = category,
                                 brands = brands,
                                 specialties = specs,
+                                template = template.trim().ifBlank { DEFAULT_TRADER_TEMPLATE },
                             )
                         )
                     },
                     modifier = Modifier.fillMaxWidth(),
                 )
                 Spacer(Modifier.height(8.dp))
-                Text(
-                    text = "الاسم ورقم الواتساب مطلوبان. التصنيف يُستخدم لعرض التاجر المناسب لكل طلب.",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = scheme.onSurfaceVariant,
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Spacer(Modifier.height(6.dp))
                 Text(
                     text = "إلغاء",
                     style = MaterialTheme.typography.labelMedium,

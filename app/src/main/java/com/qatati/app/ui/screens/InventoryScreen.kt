@@ -30,8 +30,10 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CloudUpload
+import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Inventory2
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -68,6 +70,7 @@ import com.qatati.app.data.formatNumber
 import com.qatati.app.data.formatYer
 import com.qatati.app.data.importInventoryFromUri
 import com.qatati.app.ui.components.CircleIconButton
+import com.qatati.app.ui.components.GhostButton
 import com.qatati.app.ui.components.GradientButton
 import com.qatati.app.ui.components.ScreenIconBadge
 import com.qatati.app.ui.components.SoftCard
@@ -85,6 +88,7 @@ fun InventoryScreen(
     settings: AppSettings,
     onAddMany: (List<InventoryItem>) -> Unit,
     onAddItem: (InventoryItem) -> Unit,
+    onDeleteItem: (Int) -> Unit,
     onToast: (String) -> Unit,
 ) {
     val scheme = MaterialTheme.colorScheme
@@ -93,6 +97,7 @@ fun InventoryScreen(
     var query by remember { mutableStateOf("") }
     var showAddDialog by remember { mutableStateOf(false) }
     var importing by remember { mutableStateOf(false) }
+    var pendingDelete by remember { mutableStateOf<InventoryItem?>(null) }
     val nextId = (inventory.maxOfOrNull { it.id } ?: 0) + 1
 
     val picker = rememberLauncherForActivityResult(
@@ -480,7 +485,7 @@ fun InventoryScreen(
         } else {
             val shown = filtered.take(MAX_VISIBLE_ROWS)
             items(shown, key = { it.id }) { item ->
-                InventoryCard(item = item)
+                InventoryCard(item = item, onDelete = { pendingDelete = item })
             }
             if (filtered.size > MAX_VISIBLE_ROWS) {
                 item {
@@ -507,6 +512,47 @@ fun InventoryScreen(
             onAdd = { item ->
                 onAddItem(item)
                 showAddDialog = false
+            },
+        )
+    }
+
+    pendingDelete?.let { target ->
+        AlertDialog(
+            onDismissRequest = { pendingDelete = null },
+            containerColor = scheme.surface,
+            shape = RoundedCornerShape(24.dp),
+            title = {
+                Text(
+                    text = "حذف القطعة من المخزون؟",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = scheme.error,
+                )
+            },
+            text = {
+                Text(
+                    text = "«${target.description}»\nلن تظهر هذه القطعة في فحص المخزون بعد الآن، وأي طلب لها سيوجَّه تلقائياً للتجار المتخصصين.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = scheme.onSurfaceVariant,
+                    lineHeight = 20.sp,
+                )
+            },
+            confirmButton = {
+                GradientButton(
+                    text = "حذف القطعة",
+                    icon = Icons.Rounded.Delete,
+                    onClick = {
+                        val id = target.id
+                        pendingDelete = null
+                        onDeleteItem(id)
+                    },
+                )
+            },
+            dismissButton = {
+                GhostButton(
+                    text = "إلغاء",
+                    onClick = { pendingDelete = null },
+                )
             },
         )
     }
@@ -549,7 +595,7 @@ private fun InvStat(
 }
 
 @Composable
-private fun InventoryCard(item: InventoryItem) {
+private fun InventoryCard(item: InventoryItem, onDelete: () -> Unit) {
     val scheme = MaterialTheme.colorScheme
     val salePrice = customerPrice(item.basePrice)
     SoftCard(
@@ -615,6 +661,32 @@ private fun InventoryCard(item: InventoryItem) {
                     color = scheme.onSurfaceVariant,
                     maxLines = 1,
                 )
+                Spacer(Modifier.height(5.dp))
+                Surface(
+                    onClick = onDelete,
+                    shape = RoundedCornerShape(9.dp),
+                    color = scheme.errorContainer,
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Delete,
+                            contentDescription = "حذف القطعة",
+                            tint = scheme.onErrorContainer,
+                            modifier = Modifier.size(13.dp),
+                        )
+                        Text(
+                            text = "حذف",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = scheme.onErrorContainer,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                        )
+                    }
+                }
             }
         }
     }

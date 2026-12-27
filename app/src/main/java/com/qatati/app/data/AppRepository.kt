@@ -111,6 +111,7 @@ class AppRepository(context: Context) {
                     .put("city", offer.city)
                     .put("rating", offer.rating)
                     .put("response", offer.response)
+                    .put("partName", offer.partName)
             )
         }
         return JSONObject()
@@ -152,6 +153,7 @@ class AppRepository(context: Context) {
                     city = f.optString("city"),
                     rating = f.optString("rating"),
                     response = f.optString("response"),
+                    partName = f.optString("partName"),
                 )
             )
         }
@@ -206,9 +208,11 @@ class AppRepository(context: Context) {
                         )
                     }
                 }
-                if (items.isNotEmpty()) return items
+                // An existing (even empty) file is the source of truth: if the user deleted
+                // every part we must NOT re-seed the demo inventory.
+                return items
             } catch (_: Exception) {
-                // fall through to seed
+                // fall through to migration / seed on unreadable file
             }
         }
         // Migration from the old SharedPreferences inventory (or fresh install → seed).
@@ -330,10 +334,13 @@ class AppRepository(context: Context) {
                         category = category,
                         brands = brands,
                         specialties = specialties,
+                        template = o.optString("template", "")
+                            .takeIf { it.isNotBlank() } ?: DEFAULT_TRADER_TEMPLATE,
                     )
                 )
             }
-            if (result.isEmpty()) seedSuppliers() else result
+            // Empty list means the user deleted all traders — do not re-seed.
+            result
         } catch (_: Exception) {
             seedSuppliers()
         }
@@ -355,6 +362,7 @@ class AppRepository(context: Context) {
                     .put("category", s.category)
                     .put("brands", JSONArray(s.brands))
                     .put("specialties", JSONArray(s.specialties))
+                    .put("template", s.template)
             )
         }
         prefs.edit().putString("suppliers", arr.toString()).apply()
@@ -400,5 +408,153 @@ class AppRepository(context: Context) {
 
     fun clearInbox() {
         prefs.edit().putString("inbox", "[]").apply()
+    }
+
+    // ---------- Automatic capture log (shown on the home screen) ----------
+
+    fun loadCaptureLog(): List<CaptureEvent> {
+        val raw = prefs.getString("captureLog", "[]") ?: "[]"
+        return try {
+            val arr = JSONArray(raw)
+            val out = ArrayList<CaptureEvent>()
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                out.add(
+                    CaptureEvent(
+                        type = o.optString("type", CaptureEvent.TYPE_OK),
+                        title = o.optString("title"),
+                        detail = o.optString("detail"),
+                        timestamp = o.optLong("ts"),
+                    )
+                )
+            }
+            out
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    fun addCaptureEvent(type: String, title: String, detail: String) {
+        val current = loadCaptureLog().toMutableList()
+        current.add(0, CaptureEvent(type, title, detail, System.currentTimeMillis()))
+        val capped = current.take(40)
+        val arr = JSONArray()
+        capped.forEach { e ->
+            arr.put(
+                JSONObject()
+                    .put("type", e.type)
+                    .put("title", e.title)
+                    .put("detail", e.detail)
+                    .put("ts", e.timestamp)
+            )
+        }
+        prefs.edit().putString("captureLog", arr.toString()).apply()
+    }
+
+    // ---------- Pending automatic WhatsApp sends ----------
+
+    fun pendingSends(): List<PendingSend> {
+        val raw = prefs.getString("pendingSends", "[]") ?: "[]"
+        return try {
+            val arr = JSONArray(raw)
+            val out = ArrayList<PendingSend>()
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                out.add(
+                    PendingSend(
+                        id = o.optInt("id"),
+                        phone = o.optString("phone"),
+                        text = o.optString("text"),
+                        kind = o.optString("kind"),
+                        orderId = o.optInt("orderId"),
+                        recipientName = o.optString("recipientName"),
+                        createdAt = o.optLong("createdAt"),
+                    )
+                )
+            }
+            out
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun savePendingSends(list: List<PendingSend>) {
+        val arr = JSONArray()
+        list.forEach { p ->
+            arr.put(
+                JSONObject()
+                    .put("id", p.id)
+                    .put("phone", p.phone)
+                    .put("text", p.text)
+                    .put("kind", p.kind)
+                    .put("orderId", p.orderId)
+                    .put("recipientName", p.recipientName)
+                    .put("createdAt", p.createdAt)
+            )
+        }
+        prefs.edit().putString("pendingSends", arr.toString()).apply()
+    }
+
+    /** Adds a message to the auto-send queue. Duplicate pending messages are ignored. */
+    fun addPendingSend(
+        phone: String,
+        text: String,
+        kind: String,
+        orderId: Int,
+        recipientName: String,
+    ): PendingSend? {
+        val digits = phone.filter { it.isDigit() }
+        if (digits.isBlank() || text.isBlank()) return null
+        val current = pendingSends().toMutableList()
+        if (current.any { it.phone == digits && it.text == text && it.kind == kind }) return null
+        val id = (current.maxOfOrNull { it.id } ?: 0) + 1
+        val pending = PendingSend(
+            id = id,
+            phone = digits,
+            text = text,
+            kind = kind,
+            orderId = orderId,
+            recipientName = recipientName,
+            createdAt = System.currentTimeMillis(),
+        )
+        current.add(pending)
+        savePendingSends(current)
+        return pending
+    }
+
+    fun removePendingSend(id: Int) {
+        val next = pendingSends().filterNot { it.id == id }
+        savePendingSends(next)
+    }
+
+    fun clearPendingSends() {
+        prefs.edit().putString("pendingSends", "[]").apply()
+    }
+
+    // ---------- Send history (for rate limits) ----------
+
+    fun recentSends(): List<Pair<String, Long>> {
+        val raw = prefs.getString("sendHistory", "[]") ?: "[]"
+        return try {
+            val arr = JSONArray(raw)
+            val out = ArrayList<Pair<String, Long>>()
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                out.add(o.optString("phone") to o.optLong("ts"))
+            }
+            out
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    fun recordSend(phone: String, timestamp: Long = System.currentTimeMillis()) {
+        val cutoff = timestamp - 24L * 60 * 60 * 1000
+        val list = (recentSends().filter { it.second >= cutoff } + (phone to timestamp)).takeLast(400)
+        val arr = JSONArray()
+        list.forEach { (p, ts) ->
+            arr.put(JSONObject().put("phone", p).put("ts", ts))
+        }
+        prefs.edit().putString("sendHistory", arr.toString()).apply()
     }
 }

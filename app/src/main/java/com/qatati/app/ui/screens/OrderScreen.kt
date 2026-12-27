@@ -58,6 +58,9 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.qatati.app.data.AiClient
 import com.qatati.app.data.AppSettings
+import com.qatati.app.data.MessageClassifier
+import com.qatati.app.data.applyOffersToParts
+import com.qatati.app.data.renderTraderTemplate
 import com.qatati.app.data.CATEGORY_DISMANTLE
 import com.qatati.app.data.CATEGORY_WHOLESALE
 import com.qatati.app.data.Order
@@ -219,6 +222,7 @@ fun OrderScreen(
                         city = if (p.city != "—" && p.city.isNotBlank()) p.city else sup?.city ?: "—",
                         rating = sup?.rating ?: "—",
                         response = sup?.response ?: "—",
+                        partName = p.note,
                     )
                 }
                 val existing = order.offers
@@ -231,6 +235,8 @@ fun OrderScreen(
                 } else {
                     val updated = order.copy(
                         offers = merged,
+                        parts = applyOffersToParts(order.parts, merged),
+                        status = "ready",
                         aiOfferAnalysis = null,
                         traderCount = maxOf(order.traderCount, merged.size),
                     )
@@ -349,6 +355,23 @@ fun OrderScreen(
                 )
             }
 
+            if (order.status == "waiting_vehicle") {
+                Spacer(Modifier.height(10.dp))
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                    color = scheme.tertiaryContainer.copy(alpha = 0.65f),
+                ) {
+                    Text(
+                        text = "⚠ الطلب يفتقد نوع السيارة وسنة الصنع — تم تجهيز رد تلقائي للعميل يطلب منه توضيح نوع السيارة وسنة الصنع.",
+                        modifier = Modifier.padding(11.dp),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = scheme.onTertiaryContainer,
+                        fontWeight = FontWeight.Bold,
+                        lineHeight = 17.sp,
+                    )
+                }
+            }
             Spacer(Modifier.height(10.dp))
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -441,7 +464,11 @@ fun OrderScreen(
                     modifier = Modifier.size(15.dp),
                 )
                 Text(
-                    text = "تم التحقق من الطلب · هامش الربح 15% مضاف تلقائياً",
+                    text = if (order.status == "waiting_vehicle") {
+                        "بانتظار نوع السيارة وسنة الصنع من العميل · هامش الربح 15% مضاف تلقائياً"
+                    } else {
+                        "تم التحقق من الطلب · هامش الربح 15% مضاف تلقائياً"
+                    },
                     style = MaterialTheme.typography.labelSmall,
                     color = scheme.onSecondaryContainer,
                     fontWeight = FontWeight.Bold,
@@ -451,6 +478,8 @@ fun OrderScreen(
 
         Spacer(Modifier.height(12.dp))
         OrderSteps(status = order.status)
+        Spacer(Modifier.height(8.dp))
+        AutoPipelineCard(order = order, matchesCount = matches.size, pendingVehicle = order.status == "waiting_vehicle")
         Spacer(Modifier.height(4.dp))
 
         // Suitable traders matched by category, car brands and part specialties
@@ -470,7 +499,7 @@ fun OrderScreen(
             }
         } else {
             Text(
-                text = "مرتبون حسب مطابقة السيارة ثم التخصص ثم الفئة — اضغط «استفسار» لإرسال القطع المطلوبة للتاجر عبر واتساب.",
+                text = "مرتبون حسب مطابقة السيارة ثم التخصص ثم الفئة — يُرسل الطلب تلقائياً لقالب كل تاجر عند عدم توفر القطع بالمخزون، أو اضغط «استفسار» يدوياً.",
                 style = MaterialTheme.typography.labelSmall,
                 color = scheme.onSurfaceVariant,
                 lineHeight = 17.sp,
@@ -481,8 +510,9 @@ fun OrderScreen(
                     match = match,
                     toneIndex = index,
                     onInquiry = {
-                        openWhatsApp(context, match.supplier.phone, orderInquiryText(order))
-                        onToast("تم فتح واتساب للاستفسار من ${match.supplier.name}")
+                        val msg = renderTraderTemplate(match.supplier.template, match.supplier.name, order)
+                        openWhatsApp(context, match.supplier.phone, msg)
+                        onToast("تم فتح واتساب للاستفسار من ${match.supplier.name} بقالبه المخصص")
                     },
                 )
             }
@@ -501,7 +531,11 @@ fun OrderScreen(
         if (order.offers.isEmpty()) {
             SoftCard(modifier = Modifier.fillMaxWidth()) {
                 Text(
-                    text = "لم تصل عروض بعد. أرسل استفسارات من «التجار المناسبون» أو الصق رسائل عروض التجار من واتساب ليستخرجها ويحللها الذكاء الاصطناعي.",
+                    text = if (order.status == "waiting_vehicle") {
+                        "بانتظار رد العميل بنوع السيارة وسنة الصنع. يمكنك أيضاً لصق عروض التجار يدوياً."
+                    } else {
+                        "لم تصل عروض بعد. عند وصول رد تاجر على واتساب يُقرأ ويُستخرج السعر تلقائياً، أو الصق رسائل العروض هنا ليستخرجها الذكاء الاصطناعي."
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     color = scheme.onSurfaceVariant,
                 )
@@ -601,7 +635,7 @@ fun OrderScreen(
                         modifier = Modifier.size(16.dp),
                     )
                     Text(
-                        text = "الرد المقترح للعميل",
+                        text = if (order.status == "waiting_vehicle") "السؤال التلقائي للعميل" else "الرد المجهّز للعميل",
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.Bold,
                         color = scheme.onSurface,
@@ -616,7 +650,11 @@ fun OrderScreen(
             }
             Spacer(Modifier.height(4.dp))
             Text(
-                text = "كل قطعة في سطر مع سعرها بالريال اليمني · هامش الربح 15% مضاف تلقائياً",
+                text = if (order.status == "waiting_vehicle") {
+                    "يُرسل تلقائياً عند استلام طلب قطع بدون نوع سيارة — والإرسال النهائي بموافقتك"
+                } else {
+                    "كل قطعة في سطر مع سعرها بالريال اليمني · هامش الربح 15% مضاف تلقائياً · إرسال الرد للعميل بموافقتك فقط"
+                },
                 style = MaterialTheme.typography.labelSmall,
                 color = scheme.onSurfaceVariant,
             )
@@ -648,7 +686,7 @@ fun OrderScreen(
                 onClick = { if (!replyLoading) generateAiReply() },
                 modifier = Modifier.fillMaxWidth(),
             )
-            if (hasAiReply) {
+            if (hasAiReply && order.status != "waiting_vehicle") {
                 Text(
                     text = "الرد صيغ بالذكاء الاصطناعي وتم التحقق من كل قطعة وسعرها والإجمالي. أي رفع سعر عند الإرسال يستخدم القالب المحلي لضمان دقة الأسعار.",
                     style = MaterialTheme.typography.labelSmall,
@@ -663,7 +701,11 @@ fun OrderScreen(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 GradientButton(
-                    text = if (order.status == "sent") "إعادة الإرسال" else "موافقة وإرسال للعميل",
+                    text = when (order.status) {
+                        "sent" -> "إعادة الإرسال"
+                        "waiting_vehicle" -> "موافقة وإرسال سؤال السيارة"
+                        else -> "موافقة وإرسال للعميل"
+                    },
                     icon = Icons.Rounded.Send,
                     onClick = { showSendDialog = true },
                     modifier = Modifier.weight(1f),
@@ -887,10 +929,13 @@ private fun PartChips(parts: List<PartLine>) {
 @Composable
 private fun OrderSteps(status: String) {
     val scheme = MaterialTheme.colorScheme
-    val labels = listOf("استلام", "تحليل", "مخزون", "تجار", "العروض", "موافقة")
+    val labels = listOf("استلام", "تحليل", "مخزون", "تجار", "رد التاجر", "العروض", "الرد", "موافقة")
     val currentStage = when (status) {
         "new" -> 1
+        "waiting_vehicle" -> 2
         "searching" -> 4
+        "ready" -> 7
+        "sent" -> 8
         else -> 5
     }
     Row(
@@ -919,7 +964,7 @@ private fun OrderSteps(status: String) {
             ) {
                 Box(
                     modifier = Modifier
-                        .size(20.dp)
+                        .size(18.dp)
                         .clip(CircleShape)
                         .background(dotColor)
                         .border(1.dp, scheme.outlineVariant, CircleShape),
@@ -930,7 +975,7 @@ private fun OrderSteps(status: String) {
                             imageVector = Icons.Rounded.Check,
                             contentDescription = null,
                             tint = contentColor,
-                            modifier = Modifier.size(12.dp),
+                            modifier = Modifier.size(11.dp),
                         )
                     }
                 }
@@ -945,9 +990,133 @@ private fun OrderSteps(status: String) {
                     fontWeight = if (done || current) FontWeight.Bold else FontWeight.Normal,
                     textAlign = TextAlign.Center,
                     maxLines = 1,
+                    fontSize = 9.sp,
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun AutoPipelineCard(
+    order: Order,
+    matchesCount: Int,
+    pendingVehicle: Boolean,
+) {
+    val scheme = MaterialTheme.colorScheme
+    val pricedCount = order.parts.count { it.basePrice != null }
+    val totalParts = order.parts.size
+    val missingCount = totalParts - pricedCount
+
+    @Composable
+    fun StepRow(step: String, title: String, detail: String, state: Int) {
+        // state: 2 done, 1 active, 0 waiting
+        val tint = when (state) {
+            2 -> scheme.secondary
+            1 -> scheme.tertiary
+            else -> scheme.onSurfaceVariant
+        }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 4.dp),
+            verticalAlignment = Alignment.Top,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(20.dp)
+                    .clip(CircleShape)
+                    .background(if (state == 2) scheme.secondaryContainer else scheme.surfaceVariant),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = if (state == 2) "✓" else step,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (state == 2) scheme.onSecondaryContainer else scheme.onSurfaceVariant,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 9.sp,
+                )
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = tint,
+                )
+                Text(
+                    text = detail,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = scheme.onSurfaceVariant,
+                    lineHeight = 16.sp,
+                )
+            }
+        }
+    }
+
+    SoftCard(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(
+                text = "المسار التلقائي",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.Bold,
+                color = scheme.onSurface,
+            )
+            Pill(
+                text = "تلقائي حتى موافقتك",
+                containerColor = scheme.primaryContainer,
+                contentColor = scheme.onPrimaryContainer,
+            )
+        }
+        Spacer(Modifier.height(4.dp))
+        StepRow("1", "استلام الرسالة وتصنيفها", "طلب قطع من محادثة فردية (المجموعات تُتجاهل)", 2)
+        StepRow("2", "تحليل الطلب", "استخراج القطع والسيارة والمحرك", if (order.confidence >= 80) 2 else 1)
+        if (pendingVehicle) {
+            StepRow("3", "نوع السيارة ناقص", "تم تجهيز سؤال تلقائي للعميل عن نوع السيارة وسنة الصنع", 1)
+        } else {
+            StepRow(
+                "3",
+                "فحص المخزون",
+                if (missingCount == 0) "كل القطع ($totalParts) متوفرة في مخزونك — لا حاجة للتواصل مع التجار"
+                else "$pricedCount من $totalParts متوفرة بالمخزون · $missingCount تحتاج التجار",
+                2,
+            )
+            StepRow(
+                "4",
+                "اختيار التجار المتخصصين",
+                if (missingCount == 0) "لا حاجة — القطع متوفرة" else "$matchesCount تاجر مطابق للسيارة والتخصص ونوع التعامل",
+                if (missingCount == 0) 2 else if (order.traderCount > 0) 2 else 1,
+            )
+            StepRow(
+                "5",
+                "الإرسال التلقائي للتجار",
+                if (missingCount == 0) "لم يُرسل شيء" else "${order.traderCount} استفسار مجهّز بقالب كل تاجر · يفتح واتساب ويرسل تلقائياً",
+                if (missingCount == 0 || order.traderCount > 0) 2 else 1,
+            )
+            StepRow(
+                "6",
+                "قراءة ردود التجار واستخراج الأسعار",
+                if (order.offers.isEmpty()) "بانتظار رد التاجر على واتساب" else "${order.offers.size} عرض مستخرج تلقائياً",
+                if (order.offers.isNotEmpty()) 2 else if (order.traderCount > 0) 1 else 0,
+            )
+            StepRow(
+                "7",
+                "تجهيز الرد للعميل بهامش 15%",
+                if (pricedCount > 0) "تم تسعير $pricedCount قطعة بالريال اليمني وطرح 15% ربح" else "يُجهّز تلقائياً عند وصول أول عرض",
+                if (pricedCount > 0) 2 else 0,
+            )
+        }
+        StepRow(
+            "8",
+            "إرسال الرد للعميل",
+            if (order.status == "sent") "تم الإرسال للعميل ✓" else "بموافقتك فقط — اضغط «موافقة وإرسال»",
+            if (order.status == "sent") 2 else 0,
+        )
     }
 }
 
@@ -1237,6 +1406,9 @@ private fun StepBoxButton(
 
 /** Uses the validated AI reply only when no extra raise was chosen; otherwise the exact local template. */
 private fun replyFor(order: Order, extraPercent: Int): String {
+    if (order.status == "waiting_vehicle") {
+        return MessageClassifier.missingVehicleReply(order.customerName)
+    }
     val ai = order.aiReply
     return if (extraPercent == 0 && !ai.isNullOrBlank() && order.aiReplyRaise == 0) ai else buildReplyText(order, extraPercent)
 }

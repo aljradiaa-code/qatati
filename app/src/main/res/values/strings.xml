@@ -1,3 +1,5 @@
 <resources>
     <string name="app_name">قطعتي</string>
+    <string name="accessibility_service_label">قطعتي — الإرسال التلقائي عبر واتساب</string>
+    <string name="accessibility_service_description">يستخدمه تطبيق قطعتي لإرسال استفسارات التجار والردود التلقائية المجهزة عبر واتساب دون أن تضغط زر الإرسال يدوياً. لا يقرأ الخدمة أي محتوى خارج محادثات واتساب.</string>
 </resources>

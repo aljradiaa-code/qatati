@@ -5,6 +5,14 @@ import kotlin.math.roundToLong
 
 const val PROFIT_PERCENT = 15
 
+/** Default WhatsApp message sent automatically to a trader about an order. */
+const val DEFAULT_TRADER_TEMPLATE =
+    "السلام عليكم {اسم_التاجر}،\nأبغى أسعار القطع التالية:\n{القطع}\nالسيارة: {السيارة} · المحرك: {المحرك}"
+
+/** Automatic question sent to a customer when their parts request has no car type / model. */
+const val MISSING_VEHICLE_REPLY =
+    "أهلاً {الاسم}، من فضلك وضّح نوع السيارة وسنة الصنع حتى نتمكن من توفير القطع المطلوبة لك."
+
 data class PartLine(
     val name: String,
     val basePrice: Long? = null,
@@ -18,6 +26,8 @@ data class Offer(
     val city: String,
     val rating: String,
     val response: String,
+    /** Name of the specific part this price is for (empty when it is a total/whole-order offer). */
+    val partName: String = "",
 )
 
 data class Order(
@@ -64,6 +74,8 @@ data class Supplier(
     val brands: List<String> = emptyList(),
     /** engine / electrical / body / suspension / brakes / cooling / filters / general */
     val specialties: List<String> = emptyList(),
+    /** WhatsApp template sent automatically to this trader; supports {اسم_التاجر} {القطع} {السيارة} {المحرك} {الطلب}. */
+    val template: String = DEFAULT_TRADER_TEMPLATE,
 )
 
 data class AppSettings(
@@ -108,6 +120,33 @@ data class IncomingMessage(
     val timestamp: Long,
 )
 
+/** One entry in the automatic capture log shown on the home screen. */
+data class CaptureEvent(
+    /** ok / warn / ignored */
+    val type: String,
+    val title: String,
+    val detail: String,
+    val timestamp: Long,
+) {
+    companion object {
+        const val TYPE_OK = "ok"
+        const val TYPE_WARN = "warn"
+        const val TYPE_IGNORED = "ignored"
+    }
+}
+
+/** A WhatsApp message waiting to be sent automatically (trader inquiry or customer auto-reply). */
+data class PendingSend(
+    val id: Int,
+    val phone: String,
+    val text: String,
+    /** trader_inquiry / customer_vehicle_question */
+    val kind: String,
+    val orderId: Int,
+    val recipientName: String,
+    val createdAt: Long,
+)
+
 /** Customer-facing price: adds the fixed 15% profit, then an optional extra raise chosen at send time. */
 fun customerPrice(basePrice: Long, extraRaisePercent: Int = 0): Long {
     val withProfit = basePrice.toDouble() * (100 + PROFIT_PERCENT) / 100.0
@@ -134,6 +173,7 @@ fun supplierTypeLabel(type: String): String = when (type) {
 
 fun statusLabel(status: String): String = when (status) {
     "new" -> "جديد"
+    "waiting_vehicle" -> "بانتظار نوع السيارة"
     "searching" -> "جاري البحث"
     "ready" -> "جاهز للرد"
     "sent" -> "تم الإرسال"
@@ -143,6 +183,7 @@ fun statusLabel(status: String): String = when (status) {
 
 fun statusProgress(status: String): Float = when (status) {
     "new" -> 0.18f
+    "waiting_vehicle" -> 0.3f
     "searching" -> 0.62f
     "ignored" -> 0f
     else -> 1f
@@ -160,6 +201,18 @@ fun Order.bestOfferSalePrice(): Long? = bestOffer()?.let { customerPrice(it.base
 fun buildReplyText(order: Order, extraRaisePercent: Int = 0): String {
     val priced = order.parts.filter { it.basePrice != null }
     if (priced.isEmpty()) {
+        // Merchant replied with one total price for the whole order (could not be split per part).
+        val best = order.offers.minByOrNull { it.basePrice }
+        if (best != null) {
+            val total = customerPrice(best.basePrice, extraRaisePercent)
+            val lines = mutableListOf<String>()
+            lines.add("أهلاً ${order.customerName}، توفرت لدينا القطع التالية:")
+            order.parts.forEach { part -> lines.add("• ${part.name}") }
+            lines.add("")
+            lines.add("الإجمالي: ${formatYer(total)}")
+            lines.add("الأسعار بالريال اليمني.")
+            return lines.joinToString("\n")
+        }
         return "أهلاً ${order.customerName}، جاري توفير القطع المطلوبة وسنوافيك بالأسعار قريباً."
     }
     val lines = mutableListOf<String>()
@@ -205,4 +258,71 @@ fun orderInquiryText(order: Order): String {
     val parts = order.parts.joinToString("\n") { "• ${it.name}" }
     val engine = if (order.engine.isNotBlank() && order.engine != "—") " · المحرك: ${order.engine}" else ""
     return "السلام عليكم، أبغى أسعار القطع التالية:\n$parts\nالسيارة: ${order.vehicle}$engine"
+}
+
+/**
+ * Renders a trader's saved WhatsApp template for an order. Placeholders:
+ * {اسم_التاجر} {التاجر} {القطع} {السيارة} {المحرك} {الطلب}.
+ * If the custom template omits the parts or the car, they are appended automatically
+ * so the trader always receives the complete request.
+ */
+fun renderTraderTemplate(template: String, supplierName: String, order: Order): String {
+    val raw = template.ifBlank { DEFAULT_TRADER_TEMPLATE }
+    val parts = order.parts.joinToString("\n") { "• ${it.name}" }
+    val vehicle = order.vehicle.ifBlank { "غير محدد" }
+    val engine = order.engine.takeIf { it.isNotBlank() && it != "—" } ?: "غير محدد"
+    val hasParts = raw.contains("{القطع}") || raw.contains("{الطلب}")
+    val hasVehicle = raw.contains("{السيارة}") || raw.contains("{الطلب}")
+    var out = raw
+        .replace("{اسم_التاجر}", supplierName)
+        .replace("{التاجر}", supplierName)
+        .replace("{القطع}", parts)
+        .replace("{السيارة}", vehicle)
+        .replace("{المحرك}", engine)
+        .replace("{الطلب}", orderInquiryText(order))
+    if (!hasParts && parts.isNotBlank()) out = out.trimEnd() + "\n" + parts
+    if (!hasVehicle) {
+        val engineText = if (engine != "غير محدد") " · المحرك: $engine" else ""
+        out = out.trimEnd() + "\nالسيارة: $vehicle$engineText"
+    }
+    return out.trim()
+}
+
+/**
+ * Maps the priced offers onto the order's parts (when a merchant quoted specific parts).
+ * A single-part order or an offer without a part name maps to the only part; multi-part
+ * orders rely on the part name / note returned by the AI extraction.
+ */
+fun applyOffersToParts(parts: List<PartLine>, offers: List<Offer>): List<PartLine> {
+    val updated = parts.toMutableList()
+    offers.forEach { offer ->
+        if (offer.basePrice <= 0) return@forEach
+        val noteNorm = normalizeArabic(offer.partName)
+        if (noteNorm.isBlank()) {
+            if (updated.size == 1) {
+                val p = updated[0]
+                if (p.basePrice == null || offer.basePrice < p.basePrice!!) {
+                    updated[0] = p.copy(basePrice = offer.basePrice)
+                }
+            }
+            return@forEach
+        }
+        var idx = updated.indexOfFirst { part ->
+            val pn = normalizeArabic(part.name)
+            pn.isNotBlank() && (pn == noteNorm || pn.contains(noteNorm) || noteNorm.contains(pn))
+        }
+        if (idx < 0) {
+            idx = updated.indexOfFirst { part ->
+                val pn = normalizeArabic(part.name)
+                pn.split(' ').any { it.length >= 3 && noteNorm.contains(it) }
+            }
+        }
+        if (idx >= 0) {
+            val p = updated[idx]
+            if (p.basePrice == null || offer.basePrice < p.basePrice!!) {
+                updated[idx] = p.copy(basePrice = offer.basePrice)
+            }
+        }
+    }
+    return updated
 }

@@ -9,6 +9,7 @@ import android.provider.ContactsContract
 import android.provider.Settings
 import android.widget.Toast
 import com.qatati.app.data.InventoryItem
+import com.qatati.app.data.normalizeArabic
 import java.net.URLEncoder
 import kotlin.math.roundToLong
 
@@ -48,6 +49,95 @@ fun normalizePhone(raw: String): String {
     if (s.startsWith("+")) s = s.drop(1)
     if (s.startsWith("00")) s = s.drop(2)
     return s.filter { it.isDigit() }
+}
+
+/** Builds the WhatsApp wa.me intent that opens a chat with the message pre-filled. */
+fun whatsAppIntent(phone: String, text: String): Intent {
+    val encoded = URLEncoder.encode(text, "UTF-8")
+    val digits = normalizePhone(phone)
+    val uri = if (digits.isNotBlank()) {
+        Uri.parse("https://wa.me/$digits?text=$encoded")
+    } else {
+        Uri.parse("https://wa.me/?text=$encoded")
+    }
+    return Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+}
+
+/**
+ * Finds a phone number in the device contacts that matches the WhatsApp chat title
+ * (used to auto-reply to a customer and to auto-send trader inquiries).
+ * Returns "" when the contact is not found or contacts permission is missing.
+ */
+fun findContactPhoneByName(context: Context, title: String): String {
+    val rawTitle = title.trim()
+    if (rawTitle.isBlank()) return ""
+    val digitsTitle = normalizePhone(rawTitle)
+    if (digitsTitle.length >= 9 && rawTitle.count { it.isDigit() } >= 9) return digitsTitle
+    val target = normalizeArabic(rawTitle)
+    if (target.isBlank()) return ""
+    val projection = arrayOf(
+        ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
+        ContactsContract.CommonDataKinds.Phone.NUMBER,
+    )
+    var partialMatch = ""
+    try {
+        context.contentResolver.query(
+            ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+            projection,
+            null,
+            null,
+            "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} ASC",
+        )?.use { cursor ->
+            val nameIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME)
+            val numIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER)
+            while (cursor.moveToNext()) {
+                val name = if (nameIdx >= 0) cursor.getString(nameIdx)?.trim().orEmpty() else ""
+                val rawNumber = if (numIdx >= 0) cursor.getString(numIdx)?.trim().orEmpty() else ""
+                val number = normalizePhone(rawNumber)
+                if (number.length < 7 || name.isBlank()) continue
+                val normName = normalizeArabic(name)
+                if (normName == target) return number
+                if (partialMatch.isBlank() && target.length >= 4 &&
+                    (normName.contains(target) || target.contains(normName))
+                ) {
+                    partialMatch = number
+                }
+            }
+        }
+    } catch (_: SecurityException) {
+        return ""
+    } catch (_: Exception) {
+        return ""
+    }
+    return partialMatch
+}
+
+/** True when the user enabled Qatati's accessibility service for automatic WhatsApp sending. */
+fun isAccessibilityServiceEnabled(context: Context, serviceClass: Class<*>): Boolean {
+    val expected = "${context.packageName}/${serviceClass.name}"
+    val flat = try {
+        Settings.Secure.getString(
+            context.contentResolver,
+            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+        )
+    } catch (_: Exception) {
+        null
+    } ?: return false
+    return flat.split(':').any { entry ->
+        entry.equals(expected, ignoreCase = true) ||
+            entry.equals("${context.packageName}/${serviceClass.simpleName}", ignoreCase = true)
+    }
+}
+
+fun openAccessibilitySettings(context: Context) {
+    try {
+        context.startActivity(
+            Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        )
+    } catch (_: Exception) {
+        openAppSettings(context)
+    }
 }
 
 fun readPhoneContacts(context: Context): List<Pair<String, String>> {

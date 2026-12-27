@@ -27,6 +27,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Shield
@@ -61,6 +62,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.qatati.app.automation.WhatsAppAccessibilityService
 import com.qatati.app.data.AiClient
 import com.qatati.app.data.AppSettings
 import com.qatati.app.data.PROFIT_PERCENT
@@ -70,13 +72,17 @@ import com.qatati.app.ui.components.Pill
 import com.qatati.app.ui.components.ScreenIconBadge
 import com.qatati.app.ui.components.SoftCard
 import com.qatati.app.util.areAppNotificationsEnabled
+import com.qatati.app.util.isAccessibilityServiceEnabled
 import com.qatati.app.util.isNotificationListenerEnabled
+import com.qatati.app.util.openAccessibilitySettings
 import com.qatati.app.util.openAppNotificationSettings
 import com.qatati.app.util.openNotificationListenerSettings
 
 @Composable
 fun SettingsScreen(
     settings: AppSettings,
+    pendingSendCount: Int = 0,
+    onDispatchPending: () -> Unit = {},
     onSettingsChange: (AppSettings) -> Unit,
     onToast: (String) -> Unit,
 ) {
@@ -118,6 +124,9 @@ fun SettingsScreen(
     val notificationsEnabled = remember(resumeTick) { areAppNotificationsEnabled(context) }
     val contactsEnabled = remember(resumeTick) {
         ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED
+    }
+    val accessibilityEnabled = remember(resumeTick) {
+        isAccessibilityServiceEnabled(context, WhatsAppAccessibilityService::class.java)
     }
 
     // Exchange rate (Yemeni Rial per 1 Saudi Riyal) used for Excel/PDF inventory import.
@@ -168,7 +177,7 @@ fun SettingsScreen(
                     color = scheme.onBackground,
                 )
                 Text(
-                    text = "الذكاء الاصطناعي · حدود الإرسال · الصلاحيات",
+                    text = "الالتقاط التلقائي · الذكاء الاصطناعي · حدود الإرسال",
                     style = MaterialTheme.typography.labelSmall,
                     color = scheme.onSurfaceVariant,
                 )
@@ -352,14 +361,8 @@ fun SettingsScreen(
                 onToggle = { onSettingsChange(settings.copy(randomDelay = !settings.randomDelay)) },
             )
             ToggleRow(
-                title = "موافقة قبل استفسارات التجار",
-                subtitle = "إيقاف = إرسال تلقائي ضمن الحدود",
-                checked = settings.approveTraders,
-                onToggle = { onSettingsChange(settings.copy(approveTraders = !settings.approveTraders)) },
-            )
-            ToggleRow(
-                title = "موافقة قبل الرد على العميل",
-                subtitle = "مطلوب لمراجعة الرد المقترح",
+                title = "إرسال الرد للعميل بموافقتي (اختياري)",
+                subtitle = "لا يُرسل أي رد للعميل إلا بعد تأكيدك · إرسال الطلبات للتجار تلقائي دائماً",
                 checked = settings.approveCustomer,
                 onToggle = { onSettingsChange(settings.copy(approveCustomer = !settings.approveCustomer)) },
             )
@@ -388,6 +391,44 @@ fun SettingsScreen(
 
         Spacer(Modifier.height(12.dp))
 
+        // Automatic capture & automation rules (always on)
+        SoftCard(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(7.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Bolt,
+                    contentDescription = null,
+                    tint = scheme.primary,
+                    modifier = Modifier.size(18.dp),
+                )
+                Text(
+                    text = "قواعد الالتقاط التلقائي",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = scheme.onSurface,
+                    modifier = Modifier.weight(1f),
+                )
+                Pill(
+                    text = "مطبقة",
+                    containerColor = scheme.secondaryContainer,
+                    contentColor = scheme.onSecondaryContainer,
+                )
+            }
+            Spacer(Modifier.height(6.dp))
+            RuleRow("قراءة إشعارات واتساب — المحادثات الفردية فقط", "المجموعات تُتجاهل")
+            RuleRow("التقاط رسائل طلب القطع فقط (ليس كل الرسائل)", "مفعّل")
+            RuleRow("رد تلقائي عند نقص نوع/سنة السيارة", "«ما نوع السيارة وسنة الصنع؟»")
+            RuleRow("فحص المخزون ثم اختيار التاجر المتخصص", "تلقائي")
+            RuleRow("إرسال الطلب للتاجر وقراءة رده وجلب السعر", "تلقائي")
+            RuleRow("تجهيز الرد للعميل بهامش الربح 15%", "تلقائي")
+            RuleRow("إرسال الرد للعميل", "بموافقتك فقط")
+        }
+
+        Spacer(Modifier.height(12.dp))
+
         // Permissions
         SoftCard(modifier = Modifier.fillMaxWidth()) {
             Row(
@@ -410,9 +451,14 @@ fun SettingsScreen(
             }
             Spacer(Modifier.height(4.dp))
             PermissionRow(
-                title = "الاستماع لإشعارات واتساب",
+                title = "الاستماع لإشعارات واتساب (فردية فقط)",
                 enabled = notificationEnabled,
                 onClick = { openNotificationListenerSettings(context) },
+            )
+            PermissionRow(
+                title = "الإرسال التلقائي عبر واتساب (خدمة إمكانية الوصول)",
+                enabled = accessibilityEnabled,
+                onClick = { openAccessibilitySettings(context) },
             )
             PermissionRow(
                 title = "إشعارات التطبيق",
@@ -428,7 +474,7 @@ fun SettingsScreen(
                 },
             )
             PermissionRow(
-                title = "قراءة جهات الاتصال للتجار",
+                title = "عرض جهات الاتصال عند الإضافة اليدوية فقط",
                 enabled = contactsEnabled,
                 onClick = { contactsPermissionLauncher.launch(Manifest.permission.READ_CONTACTS) },
             )
@@ -437,6 +483,22 @@ fun SettingsScreen(
                 enabled = settings.apiKey.isNotBlank(),
                 onClick = null,
             )
+            if (pendingSendCount > 0) {
+                Spacer(Modifier.height(8.dp))
+                GhostButton(
+                    text = "إرسال $pendingSendCount رسالة معلّقة الآن",
+                    icon = Icons.Rounded.Sync,
+                    onClick = onDispatchPending,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = "الرسائل المعلقة تنتظر فتح واتساب والضغط على زر الإرسال تلقائياً — تأكد من تفعيل خدمة إمكانية الوصول ثم اضغط الزر.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = scheme.onSurfaceVariant,
+                    lineHeight = 16.sp,
+                )
+            }
         }
 
         Spacer(Modifier.height(12.dp))
@@ -641,6 +703,39 @@ private fun ToggleRow(
                     .background(if (checked) scheme.primary else scheme.outline),
             )
         }
+    }
+}
+
+@Composable
+private fun RuleRow(
+    title: String,
+    value: String,
+) {
+    val scheme = MaterialTheme.colorScheme
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Text(
+            text = title,
+            style = MaterialTheme.typography.bodySmall,
+            fontWeight = FontWeight.SemiBold,
+            color = scheme.onSurface,
+            modifier = Modifier.weight(1f),
+            lineHeight = 18.sp,
+        )
+        Spacer(Modifier.size(8.dp))
+        Text(
+            text = value,
+            style = MaterialTheme.typography.labelSmall,
+            color = scheme.secondary,
+            fontWeight = FontWeight.Bold,
+            textAlign = TextAlign.End,
+            maxLines = 2,
+        )
     }
 }
 
